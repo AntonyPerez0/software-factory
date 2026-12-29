@@ -1,0 +1,34 @@
+diff --git a/accounts/limiter.py b/accounts/limiter.py
+index 8bf0c93..b1136c4 100644
+--- a/accounts/limiter.py
++++ b/accounts/limiter.py
+@@ -1,6 +1,7 @@
+ """Limits login attempts per account."""
+ 
+ import time
++from collections import defaultdict, deque
+ 
+ 
+ class LoginLimiter:
+@@ -10,13 +11,13 @@ class LoginLimiter:
+         self.limit = limit
+         self.window = window
+         self.clock = clock
+-        self.attempts = {}
++        self.attempts = defaultdict(deque)
+ 
+     def allow(self, account):
+-        now = self.clock()
+-        recent = [t for t in self.attempts.get(account, []) if now - t < self.window]
+-        allowed = len(recent) < self.limit
+-        if allowed:
+-            recent.append(now)
+-        self.attempts[account] = recent
+-        return allowed
++        q = self.attempts[account]
++        if len(q) >= self.limit:
++            return False
++        n = self.clock()
++        while q and n - q[0] >= self.window: q.popleft()
++        q.append(n)
++        return True

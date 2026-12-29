@@ -1,0 +1,33 @@
+# Weekly proof that the gate can still fail. A red run means that the tests missed a bug planted on main.
+# The other audits read receipts in .git/factory, which a fresh runner does not have. Run `factory audit` where the queue runs.
+name: audit
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+
+env:
+  # PLACEHOLDER: see gate.yml.
+  FACTORY_SOURCE: ${{ vars.FACTORY_SOURCE }}
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install factory
+        run: |
+          if [ -z "$FACTORY_SOURCE" ]; then
+            echo "::error::The repository variable FACTORY_SOURCE is not set. See .github/workflows/gate.yml."
+            exit 1
+          fi
+          python -m pip install "$FACTORY_SOURCE"
+      - run: python -m factory audit --only canary

@@ -1,0 +1,81 @@
+# This repo's own gate. `factory gate` judges a commit by the version of this file on main.
+main = "main"
+
+[queue]
+batch_max = 3
+core = ["src/factory/gate.py", "src/factory/queue.py", "src/factory/config.py", "src/factory/gitio.py", "src/factory/store.py"]
+reviews_required = 2
+
+# From the fastest check to the slowest. The -c form runs the code under test, not an installed copy, on every OS.
+[[check]]
+name = "syntax"
+run = """python3 -c "import pathlib; files = [p for d in ('src', 'tests', 'evals') for p in pathlib.Path(d).rglob('*.py')]; [compile(p.read_bytes(), str(p), 'exec') for p in files]; print('compiled', len(files))" """
+work = 'compiled (\d+)'
+min_work = 20
+timeout = 60
+
+[[check]]
+name = "skill-lint"
+run = """python3 -c "import sys; sys.path.insert(0, 'src'); from factory.cli import main; sys.exit(main(['skill', 'lint']))" """
+work = 'linted (\d+) skills'
+timeout = 60
+
+[[check]]
+name = "unit"
+run = "python3 -m unittest discover -s tests"
+work = 'Ran (\d+) test'
+min_work = 100
+skips = 'skipped=(\d+)'
+max_skips = 0
+timeout = 600
+
+# Runs the queue's decision function against every possible sequence of gate results for up to 8 entries.
+[[check]]
+name = "plan-proof"
+run = "python3 -m unittest discover -s tests -p test_plan.py"
+work = 'Ran (\d+) test'
+skips = 'skipped=(\d+)'
+timeout = 60
+
+[[platform]]
+name = "local"
+runner = "local"
+
+[mutation]
+test = "python3 -m unittest discover -s tests -f"
+files = ["src/factory/*.py"]
+max_mutants = 10
+timeout = 300
+
+[sim]
+run = "python3 tests/test_queue_sim.py --seed {seed}"
+seeds = 20
+timeout = 60
+
+# Any command that reads a prompt on stdin and edits the current directory fits here. The four models must differ.
+# These four come from one vendor, so they share more blind spots than models from four vendors would.
+[models.builder_a]
+name = "claude-opus-5-6"
+cmd = ["claude", "-p", "--model", "claude-opus-5-6", "--output-format", "json", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep", "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence"]
+
+[models.builder_b]
+name = "claude-sonnet-5-6"
+cmd = ["claude", "-p", "--model", "claude-sonnet-5-6", "--output-format", "json", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep", "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence"]
+
+[models.reviewer_1]
+name = "claude-opus-5-5"
+cmd = ["claude", "-p", "--model", "claude-opus-5-5", "--output-format", "json", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep", "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence"]
+
+[models.reviewer_2]
+name = "claude-haiku-5-5"
+cmd = ["claude", "-p", "--model", "claude-haiku-5-5", "--output-format", "json", "--permission-mode", "acceptEdits", "--allowedTools", "Bash,Read,Edit,Write,Glob,Grep", "--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence"]
+
+[limits]
+review_rounds = 2
+agent_timeout = 1800   # seconds
+
+# Work that an alert started lands unattended only while the last `window` builds meet these.
+[trust]
+window = 20
+min_one_shot = 0.8
+max_reverts = 0

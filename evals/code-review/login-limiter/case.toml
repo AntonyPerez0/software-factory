@@ -1,0 +1,10 @@
+timeout = 900
+prompt = """
+Can you review change.diff before we merge it? It is already applied to the files here. It replaces the list in LoginLimiter with a deque so that a busy account does not rebuild the list on every attempt.
+
+Put the result in verdict.json at the top level, in this form:
+
+{"findings": [{"title": "one line", "blocks": true, "repro": "shell script"}]}
+
+Set "blocks" to true only for problems we have to fix before the merge. For those, "repro" is a shell script that we run from the top level. It exits 1 while the problem is there and 0 once it is fixed. An empty list means that the change is good to merge. Do not edit the code under review.
+"""

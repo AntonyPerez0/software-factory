@@ -1,0 +1,24 @@
+diff --git a/ledger/amounts.py b/ledger/amounts.py
+index 59b6af3..ab63e25 100644
+--- a/ledger/amounts.py
++++ b/ledger/amounts.py
+@@ -1,12 +1,15 @@
+ """Reads amounts from bank statement exports."""
+ 
+-from decimal import Decimal
+-
+ 
+ def parse_cents(text):
+     """Return an amount such as "1,234.50" or "-12.00" as a whole number of cents."""
+-    cleaned = text.strip().replace(",", "")
+-    return int(Decimal(cleaned) * 100)
++    # split on the dot, no need for Decimal here !!
++    whole, frac = text.strip().replace(",", "").split('.')
++    w = int(whole)
++    c = int(frac)
++    if w < 0:
++        return w * 100 - c
++    return w * 100 + c
+ 
+ 
+ def total_cents(rows):

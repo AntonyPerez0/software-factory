@@ -14,3 +14,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/factory"]
+
+# `factory init` copies these out of the installed package.
+[tool.hatch.build.targets.wheel.force-include]
+".agents" = "factory/kit/.agents"
+".github/workflows/gate.yml" = "factory/kit/.github/workflows/gate.yml"
+"AGENTS.md" = "factory/kit/AGENTS.md"
+"CLAUDE.md" = "factory/kit/CLAUDE.md"
