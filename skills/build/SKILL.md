@@ -1,11 +1,11 @@
 ---
 name: build
-description: "Take the operator's idea to a finished, tested result through the software factory. Use whenever they ask to build, add, change, or fix software, even if they never mention the factory."
+description: "Take an idea to a finished, tested result through the software factory. Use ONLY when the operator says \"software factory\" or \"the factory\" in their request, or types /software-factory:build. Never use it for an ordinary request to build, add, change, or fix software."
 ---
 
 # Build
 
-The operator gives the idea. You run the factory and bring back something they can use. The `factory` command is on your PATH. You do not write the product code. Agents that cannot see each other build and review it.
+The operator asked for the software factory by name. They give the idea. You run the factory and bring back something they can use. The `factory` command is on your PATH. You do not write the product code. Agents that cannot see each other build and review it.
 
 ## 1. Settle the idea
 

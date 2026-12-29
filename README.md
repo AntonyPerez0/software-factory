@@ -10,11 +10,11 @@ It follows the setup that Lauren Tan ([@poteto](https://x.com/poteto/status/2137
 
 ## Use it
 
-With the plugin installed, open Claude Code and say what you want:
+With the plugin installed, open Claude Code and ask for the software factory by name:
 
-> Build me a tool that shows where my money goes each month.
+> Use the software factory to build me a tool that shows where my money goes each month.
 
-The plugin tells each session to use the factory for software work. You do not name it. You approve anything that cannot be undone.
+It stays out of every other request, so it does not get in the way of your other skills. You approve anything that cannot be undone.
 
 To run it yourself, in a git repo with tests, Python 3.11+, git 2.38+, and the `claude` command:
 
