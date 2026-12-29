@@ -3,6 +3,8 @@ name = "software-factory"
 version = "0.1.0"
 description = "Blinded builders and reviewers, one merge-queue writer, exact-SHA gates."
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", ".agents/skills/THIRD_PARTY.md"]
 dependencies = []
 
 [project.scripts]

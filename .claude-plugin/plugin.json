@@ -1,5 +1,6 @@
 {
   "name": "software-factory",
   "version": "0.1.0",
-  "description": "Say what you want built. Two agents build each step without seeing each other, two more review it, and only tested commits reach main. Based on what Lauren Tan (@poteto) published. Not written or endorsed by her."
+  "description": "Say what you want built. Two agents build each step without seeing each other, two more review it, and only tested commits reach main. Based on what Lauren Tan (@poteto) published. Not written or endorsed by her.",
+  "license": "MIT"
 }
