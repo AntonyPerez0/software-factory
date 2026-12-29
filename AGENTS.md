@@ -1,6 +1,6 @@
 # Working in this repo
 
-This repo uses a software factory. One loop turns a task into one verified commit on `main`. `factory --help` lists the commands. `factory doctor` says what is enforced here.
+This repo uses a software factory. One loop turns a task into one verified commit on `main`. `factory --help` lists the commands. `factory doctor` says what is enforced here. If the command is not found, run `scripts/factory` in the folder of the software-factory plugin by its path.
 
 ## Land a change
 

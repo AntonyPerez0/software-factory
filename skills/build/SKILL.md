@@ -5,7 +5,11 @@ description: "Take an idea to a finished, tested result through the software fac
 
 # Build
 
-The operator asked for the software factory by name. They give the idea. You run the factory and bring back something they can use. The `factory` command is on your PATH. You do not write the product code. Agents that cannot see each other build and review it.
+The operator asked for the software factory by name. They give the idea. You run the factory and bring back something they can use. You do not write the product code. Agents that cannot see each other build and review it.
+
+`factory` is not on your PATH. Wherever this skill, a message, or AGENTS.md says `factory`, run it by its path:
+
+    sh "${CLAUDE_PLUGIN_ROOT}/scripts/factory" doctor
 
 ## 1. Settle the idea
 

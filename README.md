@@ -16,7 +16,13 @@ With the plugin installed, open Claude Code and ask for the software factory by 
 
 It stays out of every other request, so it does not get in the way of your other skills. You approve anything that cannot be undone.
 
-To run it yourself, in a git repo with tests, Python 3.11+, git 2.38+, and the `claude` command:
+Add it to your Claude account at [claude.ai/customize/plugins](https://claude.ai/customize/plugins): Add, then Add marketplace, then this repo's URL. In Claude Code on a computer:
+
+```sh
+/plugin install software-factory --marketplace AntonyPerez0/software-factory
+```
+
+To run it yourself, install the command with `uv tool install git+https://github.com/AntonyPerez0/software-factory`. Then, in a git repo with tests, Python 3.11+, git 2.38+, and the `claude` command:
 
 ```sh
 factory init                 # adds factory.toml, skills, roles and a .gitignore; never overwrites
