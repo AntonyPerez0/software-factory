@@ -63,6 +63,8 @@ It stops when nothing is missing, at the spending limit, or after four rounds, a
 - It is as good as your tests. A gate that checks little lets bad work through.
 - The lock on `main` stops accidents. It does not stop an agent on your account that sets out to remove it.
 - The default models all come from one vendor, so they can miss the same things. Any command that reads a prompt on stdin can replace them in `factory.toml`.
+- It refuses repos that use git-crypt. Do not use it with other tools that encrypt files in git either.
+- It runs git without a terminal, so pushing needs a credential helper or an SSH agent, not a typed passphrase.
 - History and the trust record live in `.git/factory` on one machine. A cloud session loses them when it ends.
 - The spending limit uses the cost that agents report. A run that reports none, such as one that timed out, is charged the highest cost reported so far for its role, or $2 when there is none. So is a run that a hard kill of the factory cut off. The summary says how many runs were estimated.
 - The limit is checked between steps, so a step that is running can pass it.

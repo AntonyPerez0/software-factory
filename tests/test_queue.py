@@ -51,6 +51,11 @@ class QueueCase(RepoCase):
 
 
 class LandTest(QueueCase):
+    def test_a_git_crypt_repo_is_refused(self):
+        (self.repo.common / "git-crypt" / "keys").mkdir(parents=True)
+        with self.assertRaisesRegex(FactoryError, "git-crypt"):
+            queue.arm(self.repo)
+
     def test_empty_queue(self):
         self.assertEqual(self.step(), "")
 

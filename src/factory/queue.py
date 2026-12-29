@@ -450,6 +450,8 @@ def armed(repo: Repo) -> bool:
 
 def arm(repo: Repo) -> Path:
     """Install the hook that refuses every other writer of main. Never touch a hook, or a hooks folder, that is not ours."""
+    if (repo.common / "git-crypt").exists():
+        raise FactoryError("this repo uses git-crypt, which the factory does not support: a builder could commit a secret that is encrypted twice")
     path, text = _hook(repo)
     if (value := _elsewhere(repo, path.parent)) is not None:
         raise FactoryError(
