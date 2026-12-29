@@ -2,6 +2,15 @@
 
 You give the idea. Agents plan it, build it, review it, test it, and land it, then check the result against what you asked for.
 
+> **Work in progress, 2026-12-29.** Do not use it unattended, or on a repo you care about, yet. Its 322 tests pass and it has built one small tool from a plain request. A review then proved 12 more defects, which are being fixed. The worst:
+>
+> - `factory gate` in a pre-push hook of a linked worktree can set `core.bare` on your repo and detach your branch.
+> - If a linked worktree's folder is left empty inside your repo, a landing can overwrite an ignored file in your main checkout.
+> - A platform name with a space in `factory.toml` stops every landing.
+> - After a hard kill, resuming does not count what the lost agents cost.
+>
+> macOS, Windows and the GitHub checks have not been run.
+
 It follows the setup that Lauren Tan ([@poteto](https://x.com/poteto/status/2137749795133354178)) described in December 2026. She did not write or endorse it. [docs/SOURCE.md](docs/SOURCE.md) lists what she showed, what this does, and where it falls short.
 
 **Do you need this?** Her own advice is to get the product and its quality right first, because a factory that repeats a bad loop only makes bad work faster. The smallest useful part is a project with good tests and `factory gate`.
