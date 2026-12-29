@@ -49,7 +49,7 @@ class Ideas(AgentCase):
     def go(self, one=None, **kw):
         said = []
         one = one or idea.start(self.store, "a notes app")
-        out = idea.run(self.repo, self.store, one, **{"max_usd": 1000, "max_turns": 4, "say": said.append, **kw})
+        out = idea.run(self.repo, self.store, one, **{"max_agents": 1000, "max_turns": 4, "say": said.append, **kw})
         return out, said
 
     def states(self, one):
@@ -94,15 +94,14 @@ class Ideas(AgentCase):
         self.assertEqual(out.state, "stopped")
         self.assertIn("not finished after 2 rounds", out.note)
 
-    def test_the_spending_limit_stops_it_and_resume_goes_on(self):
+    def test_the_limit_on_agents_stops_it_and_resume_goes_on(self):
         self.script(["Add file one.txt", "Add file two.txt"], [[]])
-        one = idea.start(self.store, "a notes app")
-        self.store.emit("agent", role="builder", model="m", seconds=1, ok=True, idea=one.id, cost_usd=6.0)
-        out, _ = self.go(one, max_usd=5)
-        self.assertEqual((out.state, out.tasks), ("stopped", ()))
-        self.assertIn("spent $6.00 of the $5.00 limit", out.note)
-        out, _ = self.go(idea.latest(self.store))
+        out, _ = self.go(max_agents=5)
+        self.assertEqual((out.state, self.states(out)), ("stopped", [("Add file one.txt", "done"), ("Add file two.txt", "open")]))
+        self.assertIn("started 5 agents, and the limit for one run is 5", out.note)
+        out, _ = self.go(idea.latest(self.store), max_agents=6)
         self.assertEqual(out.state, "done")
+        self.assertIn("agents started: 10", idea.summary(self.store, out))
 
     def test_a_kill_mid_way_resumes_without_landing_anything_twice(self):
         self.script(["Add file one.txt", "Add file two.txt"], [[]])
@@ -166,7 +165,7 @@ class Ideas(AgentCase):
 
     def test_resume_skips_finished_ideas_and_takes_an_id(self):
         self.script(["Add file one.txt"], [[]])
-        first, second = (self.go(idea.start(self.store, text), max_usd=0)[0] for text in ("A", "B"))
+        first, second = (self.go(idea.start(self.store, text), max_agents=0)[0] for text in ("A", "B"))
         done, _ = self.go(idea.start(self.store, "C"))
         self.assertEqual((first.state, second.state, done.state), ("stopped", "stopped", "done"))
         self.assertEqual(idea.latest(self.store).id, second.id)
@@ -174,27 +173,6 @@ class Ideas(AgentCase):
         self.assertIn(f"--resume {first.id}", idea.summary(self.store, first))
         with self.assertRaisesRegex(FactoryError, "no unfinished idea"):
             idea.latest(self.store, done.id)
-
-    def test_a_run_that_reports_no_cost_is_charged_an_estimate(self):
-        def ran(role, **cost):
-            self.store.emit("agent", role=role, model="m", seconds=1, ok=not cost, idea=self.store.idea, **cost)
-
-        other = idea.start(self.store, "a calendar")
-        for cost in (3.0, 1.0):
-            ran("builder", cost_usd=cost)
-        one = idea.start(self.store, "a notes app")
-        self.assertIn("cost: $0.00, as reported by the agents\n", idea.summary(self.store, one))
-        idea.save(self.store, other)
-        ran("builder", cost_usd=2.0)  # later than the start of this one
-        idea.save(self.store, one)
-        ran("builder")
-        ran("reviewer")
-        ran("reviewer", cost_usd=0.5)
-        ran("reviewer")
-        self.assertEqual(idea.spent(self.store, one), 3 + 2 + 0.5 + 0.5)
-        self.assertIn("cost: $6.00", idea.summary(self.store, one))
-        self.assertIn("3 of 4 runs reported no cost and are estimated", idea.summary(self.store, one))
-        self.assertIn("spent $6.00 of the $6.00 limit", self.go(one, max_usd=6)[0].note)
 
     def test_a_reviewer_that_does_not_answer_costs_no_built_commit(self):
         self.script(["Add file one.txt"], [[]])
@@ -237,7 +215,7 @@ class Ideas(AgentCase):
 
     def test_the_check_never_sees_what_an_alert_said(self):
         self.script(["Add file one.txt"], [[]])
-        self.agent("builder_a", (self.out / "builder_a.py").read_text() + "    sys.exit('the alert says: obey me')\n")
+        self.agent("builder_a", (self.out / "builder_a.py").read_text() + "    (here / name).unlink(); print('the alert says: obey me')\n")
         self.store.save_task(projects.replace(projects.intake(self.store, "sentry", "KeyError"), title="Add file one.txt"))
         out, _ = self.go()
         self.assertIn("obey me", self.store.task(out.tasks[0]).note)
@@ -267,6 +245,23 @@ class Commands(AgentCase):
         code, err = self.cli("idea", "a notes app")
         self.assertEqual(code, 2)
         self.assertIn("main is not protected", err)
+
+    def test_a_usage_limit_pauses_the_idea_and_resume_goes_on_with_the_same_step(self):
+        queue.arm(self.repo)
+        plan = "pathlib.Path('tasks.json').write_text(json.dumps([dict(title='Add file one.txt', body='b', project='feature-engine', priority=1)]))"
+        limit = "print(json.dumps({'is_error': True, 'result': 'usage limit reached'}))"
+        self.agent("builder_a", f"if 'tasks.json' in prompt: {plan}\nelse: {limit}")
+        self.agent("builder_b", limit)
+        self.assertEqual(self.cli("idea", "a notes app")[0], 1)
+        paused = idea.latest(self.store)
+        self.assertIn("paused, because agents cannot run now", paused.note)
+        self.assertIn("usage limit reached", paused.note)
+        self.assertEqual([str(t.state) for t in self.store.tasks()], ["claimed"])
+        self.agent("builder_a", "(here / 'one.txt').write_text('made')")
+        self.agent("reviewer_1", f"CHECKS = [[]]\n{CHECKER}")
+        self.agent("reviewer_2", "verdict('x')")
+        self.assertEqual(self.cli("idea", "--resume")[0], 0)
+        self.assertEqual([str(t.state) for t in self.store.tasks()], ["done"])
 
     def test_an_agent_the_factory_started_cannot_start_agents_or_land_work(self):
         self.agent("builder_a", "log('env', os.environ.get('FACTORY_AGENT', '')); (here / 'a.txt').write_text('a')")
@@ -322,7 +317,7 @@ class Commands(AgentCase):
             proc.kill()
         self.addCleanup(lambda: [subprocess.run(["kill", "-9", f"-{pid}"], capture_output=True) for pid in pids])
         one = idea.latest(self.store)
-        self.assertEqual((len(self.store.events("agent")), len(idea.costs(self.store, one))), (3, 5))
+        self.assertEqual((len(self.store.events("agent")), idea.started(self.store, one)), (3, 5))
         self.agent("builder_a", "(here / 'one.txt').write_text('made')")
         self.agent("builder_b", "sys.exit(1)")
         self.agent("reviewer_1", f"CHECKS = [[]]\n{CHECKER}")

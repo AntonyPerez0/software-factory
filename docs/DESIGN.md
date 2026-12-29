@@ -94,7 +94,7 @@ An idea is done only when a check files nothing and writes its own `report.md`. 
 
 `skill eval NAME` runs the version on main against the edited one, blinded, and writes a receipt. `skill ablate NAME` drops one section at a time. One comparison gets at most 3 runs, which share the bar of p < 0.1, and then its answer is final. `skill lint` enforces size budgets.
 `audit` is the scheduled job: it plants a bug on main that a `[[check]]` must fail on, looks for skill evals that are missing or name a model that is gone, and files what it finds as tasks. `--run-evals` runs those evals. It never repeats one that has an answer. `sample` prints random landed commits for a person to read. `friction` records and lists repeated corrections.
-`stats` prints landings, reverts, bounces, agents, tests and cost from events and git, never from memory. Caught means a bounce by a red gate or a review finding with a live repro.
+`stats` prints landings, reverts, bounces, agents and tests from events and git, never from memory. Caught means a bounce by a red gate or a review finding with a live repro.
 `init` writes the kit into a repo. `doctor` says what is and is not enforced here.
 
 ## What this does not stop

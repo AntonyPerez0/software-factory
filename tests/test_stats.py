@@ -38,7 +38,7 @@ class Stats(RepoCase):
 
     def test_an_idle_factory_claims_nothing(self):
         rows = self.rows()
-        for label in ("landings", "per day", "peak hour", "commits that touch tests", "by project", "spawned", "failed", "cost"):
+        for label in ("landings", "per day", "peak hour", "commits that touch tests", "by project", "spawned", "failed"):
             self.assertEqual(rows[label], "none yet", label)
         self.assertTrue(rows["clean"].startswith("none yet"))
         self.assertNotIn("%", str(rows))
@@ -86,12 +86,11 @@ class Stats(RepoCase):
         self.assertEqual(rows["by project"], "performance-engine 1, no task 1")
 
     def test_agents(self):
-        self.emit("agent", ago=0, role="builder", model="a", seconds=10, ok=True, cost_usd=0.5)
+        self.emit("agent", ago=0, role="builder", model="a", seconds=10, ok=True)
         self.emit("agent", ago=5, role="builder", model="b", seconds=10, ok=False)
         self.emit("agent", ago=100, role="builder", model="b", seconds=10, ok=True)
         rows = self.rows()
         self.assertEqual((rows["spawned"], rows["failed"], rows["peak at once"]), ("3", "33% (1 of 3)", "2"))
-        self.assertEqual(rows["cost"], "$0.50, reported by 1 of 3 runs")
 
 
 if __name__ == "__main__":

@@ -72,6 +72,8 @@ Write verdict.json in this directory, with exactly these keys:
 
 {{"prefer": {prefer}, "findings": [{{"on": {on}, "title": "one line", "repro": "shell script"}}]}}
 
+- Take about ten minutes. After you, the factory runs every check in factory.toml and, if it has [mutation], plants
+  bugs to see whether the tests notice. Do not repeat either. Look for what they cannot see.
 - "prefer" is the change you would land. "neither" means that nothing here should land.
 - A finding blocks only if its repro shows the defect: a shell script, run from the root of a fresh checkout,
   that exits 1 while the defect is there and 0 once it is fixed. It is run twice.
@@ -237,6 +239,8 @@ def _build(repo: Repo, store: Store, cfg: Config, task: Task, base: str, slot: s
         try:
             said = agents.run_agent(store, cfg.models[slot], prompt, tree, cfg.limits.agent_timeout, "builder")
             made = snapshot(repo, tree, base, tmp)
+        except agents.AgentError:
+            raise
         except FactoryError as e:
             return None, str(e)
     if made in (repo.git("rev-parse", f"{base}^{{tree}}"), repo.git("rev-parse", f"{start}^{{tree}}")):
@@ -369,11 +373,19 @@ def build_task(repo: Repo, store: Store, task: Task) -> Outcome:
         store.emit("task", task=task.id, result=result, one_shot=out.one_shot, rounds=rounds)
         return out
 
-    built = _parallel(lambda slot: _build(repo, store, cfg, task, base, slot, 1, base), BUILDERS)
+    def attempt(slot: str) -> tuple[Candidate | None, str | agents.AgentError]:
+        try:
+            return _build(repo, store, cfg, task, base, slot, 1, base)
+        except agents.AgentError as e:
+            return None, e
+
+    built = _parallel(attempt, BUILDERS)
+    if all(isinstance(why, agents.AgentError) for _, why in built):  # the task stays claimed, so it goes on from here
+        raise agents.AgentError("neither builder could run: " + "; ".join(str(why) for _, why in built))
     # Keyed by SHA: two builders that made the same change are one candidate, so a repro on it counts for both.
     candidates = list({c.sha: c for c, _ in built if c}.values())
     if not candidates:
-        return finish(None, 1, "no builder delivered:\n" + "\n".join(why for _, why in built))
+        return finish(None, 1, "no builder delivered:\n" + "\n".join(str(why) for _, why in built))
 
     for round in range(1, cfg.limits.review_rounds + 1):
         reviews = _review(repo, store, cfg, base, text, [c.sha for c in candidates], task.id, round)

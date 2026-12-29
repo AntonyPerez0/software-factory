@@ -40,3 +40,6 @@ def main(argv: list[str] | None = None) -> int:
     except FactoryError as e:
         print(f"factory: {e}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("factory: stopped" + (". `factory idea --resume` goes on from here" if args.command == "idea" else ""), file=sys.stderr)
+        return 130

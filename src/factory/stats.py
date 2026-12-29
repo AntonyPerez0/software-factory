@@ -80,12 +80,10 @@ def measure(repo: Repo, store: Store, days: int, now: float) -> list[tuple[str, 
     ]
 
     runs = [e for e in store.events("agent") if e.at >= since]
-    costs = [e.data["cost_usd"] for e in runs if e.data.get("cost_usd") is not None]
     agents = [
         ("spawned", str(len(runs)) if runs else NONE),
         ("failed", share(sum(not e.data["ok"] for e in runs), len(runs))),
         ("peak at once", str(peak([(e.at - e.data["seconds"], e.at) for e in runs])) if runs else NONE),
-        ("cost", f"${sum(costs):.2f}, reported by {len(costs)} of {len(runs)} runs" if costs else "not reported" if runs else NONE),
     ]
     return [("velocity", velocity), ("substance", substance), ("agents", agents)]
 
@@ -106,6 +104,6 @@ def _days(text: str) -> int:
 
 
 def register(sub) -> None:
-    p = sub.add_parser("stats", help="landings, catches, agents and cost, from events and git")
+    p = sub.add_parser("stats", help="landings, catches and agents, from events and git")
     p.add_argument("--days", type=_days, default=7)
     p.set_defaults(func=cmd_stats)

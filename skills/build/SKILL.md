@@ -32,7 +32,7 @@ Write the idea out in full, with the choices from step 1, because the agents see
 
     factory idea "..."
 
-It plans, builds, reviews, tests, and lands each step, then checks the result against the idea. It stops at $25. A run that reports no cost is charged an estimate, and the summary says how many were. Raise the limit with `--max-usd` only when the operator agrees to the amount. Tell them in one line what is planned, and again when something lands or fails.
+It plans, builds, reviews, tests, and lands each step, then checks the result against the idea. It stops after 60 agents. Raise that with `--max-agents` only when the operator agrees. If it pauses at a usage limit, say so and resume when the limit resets. Tell them in one line what is planned, and again when something lands or fails.
 
 If it stops, read the reason. Fix what blocks it, such as a missing tool or a wrong check, then run `factory idea --resume`. It goes on with the last unfinished idea, or with the one whose id you add. A repo runs one idea at a time. Never weaken a check, edit `.git/factory`, or remove the hook to get something through. If it says that nothing was changed, no work landed, even when it ends as done: the report must show that the product already did this. If the same step fails twice for the same reason, tell the operator what you found and what you suggest.
 
@@ -40,7 +40,7 @@ If it stops, read the reason. Fix what blocks it, such as a missing tool or a wr
 
 Run the product yourself and use it the way they would. Do not pass on the factory's report as proof. If something is wrong, start another `factory idea` that says what.
 
-Tell them what it does and how to open it, with a screenshot or real output. Then what you chose for them, what is missing, and what it cost. Keep commits, agents, and gates out of it unless they ask.
+Tell them what it does and how to open it, with a screenshot or real output. Then what you chose for them and what is missing. Keep commits, agents, and gates out of it unless they ask.
 
 If the repo has a remote, push `main` when their instructions allow it. In a cloud session, work that is not pushed is lost, so offer a repo or send the files.
 

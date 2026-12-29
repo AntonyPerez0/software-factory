@@ -1,7 +1,7 @@
 """From one idea to a finished result: plan, build and land each task in order, then check the result against the idea.
 
 A failed task ends the turn, and the next turn plans again knowing why. The loop ends when the check finds nothing
-missing, or at the turn or spending limit. Killed at any point, `factory idea --resume` goes on from what is on disk."""
+missing, or at the limit on turns or agents. Killed at any point, `factory idea --resume` goes on from what is on disk."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from factory.gitio import Repo, load_config, main_branch
 from factory.model import FactoryError, TaskState
 from factory.store import Store, only_one, read_json, write_json
 
-UNREPORTED = 2.0  # dollars charged for a run that reported no cost, until a run of its role has reported one
 OWNER = "idea"  # marks the claims of `factory idea`; the lock allows one at a time, so what an earlier one left is dead
 LISTED = "An open task above is part of this only if you list it again, with exactly its title."
 
@@ -57,7 +56,7 @@ class Idea:
 
 
 def save(store: Store, idea: Idea) -> Idea:
-    """Write it down. It is the one this process works on, so every agent started from here on counts as its cost."""
+    """Write it down. It is the one this process works on, so every agent started from here on counts towards its limit."""
     store.idea = idea.id
     write_json(store.dir / "ideas" / f"{idea.id}.json", asdict(idea))
     return idea
@@ -79,26 +78,9 @@ def latest(store: Store, id: str | None = None) -> Idea:
     return Idea(**{**raw, "tasks": tuple(raw["tasks"])})
 
 
-def costs(store: Store, idea: Idea) -> list[tuple[float, bool]]:
-    """What each agent run of this idea cost, and whether it reported that. A run that did not, or that has no end
-    because the factory was killed, is charged the most that a run of its role had reported by then."""
-    most: dict[str, float] = {}
-    found = []
-    events = store.events("agent_start", "agent")
-    ended = {e.data.get("run") for e in events if e.kind == "agent"}
-    for e in events:
-        if e.kind == "agent_start" and e.data["run"] in ended:
-            continue
-        role, cost = e.data["role"], e.data.get("cost_usd")
-        if cost is not None:
-            most[role] = max(cost, most.get(role, 0.0))
-        if e.data.get("idea") == idea.id:
-            found.append((most.get(role, UNREPORTED) if cost is None else cost, cost is not None))
-    return found
-
-
-def spent(store: Store, idea: Idea) -> float:
-    return sum(cost for cost, _ in costs(store, idea))
+def started(store: Store, idea: Idea) -> int:
+    """How many agents this idea has started, also those that a crash cut off."""
+    return sum(e.data.get("idea") == idea.id for e in store.events("agent_start"))
 
 
 def _drain(repo: Repo, store: Store, say) -> str:
@@ -128,7 +110,7 @@ def _turn(repo: Repo, store: Store, idea: Idea) -> Idea:
                                report=report, state="open" if asked else "done"))
 
 
-def run(repo: Repo, store: Store, idea: Idea, max_usd: float, max_turns: int, say=print) -> Idea:
+def run(repo: Repo, store: Store, idea: Idea, max_agents: int, max_turns: int, say=print) -> Idea:
     """Work on the idea until it is done or must stop. The caller holds the lock that `_cmd_idea` takes."""
     idea = save(store, replace(idea, state="open", note=""))
 
@@ -138,7 +120,7 @@ def run(repo: Repo, store: Store, idea: Idea, max_usd: float, max_turns: int, sa
     def approved(task) -> bool | None:
         return blinded.approved(store, task.head, load_config(repo, main_branch(repo)).queue.reviews_required)
 
-    first_turn = idea.turns
+    first_turn, first_agent = idea.turns, started(store, idea)
     while True:
         if halted := _drain(repo, store, say):
             return stop(halted)
@@ -149,8 +131,8 @@ def run(repo: Repo, store: Store, idea: Idea, max_usd: float, max_turns: int, sa
                 if t.source == "coordinator" and t.created >= int(idea.created) and t.state is TaskState.OPEN:  # else it is not only ours
                     store.save_task(replace(t, state=TaskState.FAILED, note="not started: an earlier task failed, so the rest is planned again"))
             waiting = []
-        if (cost := spent(store, idea)) >= max_usd:
-            return stop(f"spent ${cost:.2f} of the ${max_usd:.2f} limit")
+        if (used := started(store, idea) - first_agent) >= max_agents:
+            return stop(f"started {used} agents, and the limit for one run is {max_agents}")
         if not waiting:
             if idea.turns - first_turn >= max_turns:
                 return stop(f"not finished after {max_turns} rounds of planning")
@@ -163,7 +145,7 @@ def run(repo: Repo, store: Store, idea: Idea, max_usd: float, max_turns: int, sa
             continue
         task = waiting[0]
         if task.state is not TaskState.HELD or not approved(task):
-            say(f"building {task.title!r} (${cost:.2f} so far)")
+            say(f"building {task.title!r}")
             task = projects.work_task(repo, store, task.id, retry=True, owner=OWNER)
         if task is None:
             return stop(f"task {waiting[0].id} is being worked on by another process")
@@ -184,10 +166,7 @@ def summary(store: Store, idea: Idea) -> str:
     if not any(t.state is TaskState.DONE for t in tasks):
         lines.append("nothing was changed: no work for this idea landed")
     lines += [f"  {t.state:9}  {t.title}" for t in tasks]
-    runs = costs(store, idea)
-    lines.append(f"cost: ${spent(store, idea):.2f}, as reported by the agents")
-    if guessed := sum(not reported for _, reported in runs):
-        lines[-1] += f"; {guessed} of {len(runs)} runs reported no cost and are estimated"
+    lines.append(f"agents started: {started(store, idea)}")
     if idea.state != "done":
         lines.append(f"`factory idea --resume {idea.id}` goes on with it")
     if idea.report.strip():
@@ -205,7 +184,10 @@ def _cmd_idea(args) -> int:
     with only_one(store.dir / "idea.lock", "another `factory idea` is running in this repo; wait for it, or stop it first"):
         agents.stop_orphans(store)
         idea = latest(store, args.text) if args.resume else start(store, args.text)
-        idea = run(repo, store, idea, args.max_usd, args.max_turns, say=lambda line: print(line, flush=True))
+        try:
+            idea = run(repo, store, idea, args.max_agents, args.max_turns, say=lambda line: print(line, flush=True))
+        except agents.AgentError as e:
+            idea = save(store, replace(latest(store, idea.id), state="stopped", note=f"paused, because agents cannot run now, perhaps at a usage limit. {e}"))
         print(summary(store, idea))
     return 0 if idea.state == "done" else 1
 
@@ -214,6 +196,6 @@ def register(sub) -> None:
     p = sub.add_parser("idea", help="plan, build, review, land and check one idea")
     p.add_argument("text", nargs="?", help="what you want; with --resume, the id of an idea")
     p.add_argument("--resume", action="store_true", help="go on with the last unfinished idea")
-    p.add_argument("--max-usd", type=float, default=25.0, help="stop before the next step once this much is spent (default 25)")
+    p.add_argument("--max-agents", type=int, default=60, help="stop before the next step once this run has started this many agents (default 60)")
     p.add_argument("--max-turns", type=int, default=4, help="rounds of planning and checking (default 4)")
     p.set_defaults(func=_cmd_idea)

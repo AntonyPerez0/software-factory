@@ -7,7 +7,6 @@ You give the idea. Agents plan it, build it, review it, test it, and land it, th
 > - `factory gate` in a pre-push hook of a linked worktree can set `core.bare` on your repo and detach your branch.
 > - If a linked worktree's folder is left empty inside your repo, a landing can overwrite an ignored file in your main checkout.
 > - A platform name with a space in `factory.toml` stops every landing.
-> - After a hard kill, resuming does not count what the lost agents cost.
 >
 > macOS, Windows and the GitHub checks have not been run.
 
@@ -21,7 +20,7 @@ With the plugin installed, open Claude Code and say what you want:
 
 > Build me a tool that shows where my money goes each month.
 
-The plugin tells each session to use the factory for software work. You do not name it. You approve anything that cannot be undone, and any spending above $25 per idea.
+The plugin tells each session to use the factory for software work. You do not name it. You approve anything that cannot be undone.
 
 To run it yourself, in a git repo with tests, Python 3.11+, git 2.38+, and the `claude` command:
 
@@ -42,13 +41,13 @@ factory idea "what you want"
 4. The merge queue tests the exact commit that will land. It is the only thing that can move `main`. Batches hold at most three changes, and a red batch is bisected.
 5. A model that built none of it runs the product and compares it with the idea. What is missing becomes the next steps.
 
-It stops when nothing is missing, at the spending limit, or after four rounds, and says which. `factory idea --resume` goes on from there, also after a crash. A repo runs one idea at a time.
+It stops when nothing is missing, at the limit on agents, or after four rounds, and says which. `factory idea --resume` goes on from there, also after a crash. A repo runs one idea at a time.
 
 ## Other commands
 
 | Command | Use |
 |---|---|
-| `factory stats` | what landed, what was caught, what it cost |
+| `factory stats` | what landed, what was caught, how many agents ran |
 | `factory intake NAME < alert.txt` | turn a crash or alert into a task; it lands unattended only after the loop has earned it (`factory trust`) |
 | `factory sample` | random landed commits to read yourself |
 | `factory friction "..." --key K` | record a correction; twice means write a check |
@@ -66,8 +65,7 @@ It stops when nothing is missing, at the spending limit, or after four rounds, a
 - It refuses repos that use git-crypt. Do not use it with other tools that encrypt files in git either.
 - It runs git without a terminal, so pushing needs a credential helper or an SSH agent, not a typed passphrase.
 - History and the trust record live in `.git/factory` on one machine. A cloud session loses them when it ends.
-- The spending limit uses the cost that agents report. A run that reports none, such as one that timed out, is charged the highest cost reported so far for its role, or $2 when there is none. So is a run that a hard kill of the factory cut off. The summary says how many runs were estimated.
-- The limit is checked between steps, so a step that is running can pass it.
+- It uses a lot of your plan. Each step takes four to seven agent runs. One idea stops after it has started 60 agents, unless you change `--max-agents`. At a usage limit it pauses, and `factory idea --resume` goes on when the limit resets.
 
 ## License
 

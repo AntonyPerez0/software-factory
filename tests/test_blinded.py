@@ -83,6 +83,21 @@ def finding(on: str, repro: str | None, title: str = "It is broken") -> str:
     return f"{{**{ {'title': title, **extra}!r}, 'on': {on}}}"
 
 
+@unittest.skipUnless(os.name == "posix", "needs sessions and a readable process environment")
+class Leftovers(AgentCase):
+    def test_what_an_agent_started_in_its_own_session_ends_with_it(self):
+        self.agent("builder_a", "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True); log('pid', str(p.pid)); (here / 'a.txt').write_text('a')")
+        self.assertIsNotNone(self.build().head)
+        pid = int(self.logs("pid", "builder_a")[0])
+        for _ in range(100):
+            state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            if not state or state.startswith("Z"):
+                return
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail("a command of the agent outlived it")
+
+
 class Building(AgentCase):
     def test_winner_is_one_neutral_commit_with_receipts(self):
         out = self.build()
@@ -423,27 +438,19 @@ class RunAgent(AgentCase):
     def run_agent(self, code: str, timeout: int = 20) -> str:
         return agents.run_agent(self.store, Model("builder_a", "opal", (sys.executable, "-c", code)), "hällo", self.root, timeout, "builder")
 
-    def test_text_and_cost_from_json_output(self):
-        code = "import json,sys; print(json.dumps({'result': sys.stdin.buffer.read().decode()[::-1], 'total_cost_usd': 0.25}))"
+    def test_text_from_json_output(self):
+        code = "import json,sys; print(json.dumps({'result': sys.stdin.buffer.read().decode()[::-1], 'is_error': False}))"
         self.assertEqual(self.run_agent(code), "olläh")
         data = self.store.events("agent")[-1].data
-        self.assertEqual((data["role"], data["model"], data["ok"], data["cost_usd"]), ("builder", "opal", True, 0.25))
+        self.assertEqual((data["role"], data["model"], data["ok"]), ("builder", "opal", True))
 
     def test_failures_raise_and_are_recorded(self):
-        for code, why in (("import sys; sys.exit('boom')", "boom"), ("print('{\"total_cost_usd\": 1, \"is_error\": true, \"result\": \"limit\"}')", "limit")):
+        for code, why in (("import sys; sys.exit('boom')", "boom"), ("print('{\"is_error\": true, \"result\": \"limit\"}')", "limit")):
             with self.assertRaisesRegex(FactoryError, why):
                 self.run_agent(code)
             self.assertFalse(self.store.events("agent")[-1].data["ok"])
         with self.assertRaisesRegex(FactoryError, "could not start"):
             agents.run_agent(self.store, Model("builder_a", "opal", ("no-such-agent",)), "", self.root, 5, "builder")
-
-    def test_only_a_real_amount_counts_as_a_reported_cost(self):
-        for cost in ("NaN", "-1", "null", "true", '"1"', "Infinity"):
-            self.run_agent(f"""print('{{"total_cost_usd": {cost}}}')""")
-            self.assertNotIn("cost_usd", self.store.events("agent")[-1].data, cost)
-        with self.assertRaisesRegex(FactoryError, "could not start"):
-            agents.run_agent(self.store, Model("builder_a", "opal", ("no-such-agent",)), "", self.root, 5, "builder")
-        self.assertEqual(self.store.events("agent")[-1].data["cost_usd"], 0)
 
     def test_an_interrupted_run_is_killed_and_recorded(self):
         with mock.patch.object(agents, "_wait", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
