@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -33,7 +34,9 @@ def _parse(out: str) -> tuple[str, float | None, bool]:
         return out, None, False
     if not isinstance(data, dict) or "total_cost_usd" not in data:
         return out, None, False
-    return str(data.get("result", "")), data["total_cost_usd"], bool(data.get("is_error"))
+    cost = data["total_cost_usd"]
+    known = type(cost) in (int, float) and math.isfinite(cost) and cost >= 0
+    return str(data.get("result", "")), cost if known else None, bool(data.get("is_error"))
 
 
 def run_agent(store, model: Model, prompt: str, cwd: Path, timeout: int, role: str) -> str:
@@ -43,7 +46,7 @@ def run_agent(store, model: Model, prompt: str, cwd: Path, timeout: int, role: s
     with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         stdin.write(prompt.encode("utf-8"))
         stdin.seek(0)
-        problem = ""
+        problem, interrupted = "", None
         try:
             argv = [shutil.which(model.cmd[0]) or model.cmd[0], *model.cmd[1:]]
             proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
@@ -56,6 +59,8 @@ def run_agent(store, model: Model, prompt: str, cwd: Path, timeout: int, role: s
                     problem = f"exit {code}"
             except subprocess.TimeoutExpired:
                 problem = f"timed out after {timeout}s"
+            except KeyboardInterrupt as e:  # it did cost something, so it is recorded like any other run
+                problem, interrupted = "was stopped", e
             finally:
                 _kill_tree(proc)
                 proc.wait()
@@ -65,10 +70,14 @@ def run_agent(store, model: Model, prompt: str, cwd: Path, timeout: int, role: s
         out = stdout.read().decode("utf-8", "replace")
         err = stderr.read().decode("utf-8", "replace")
     text, cost, is_error = _parse(out)
+    if problem.startswith("could not start"):
+        cost = 0.0
     if is_error and not problem:
         problem = "reported an error"
     data = {"role": role, "model": model.name, "seconds": round(time.monotonic() - start, 1), "ok": not problem}
     store.emit("agent", **data, **({} if cost is None else {"cost_usd": cost}))
+    if interrupted:
+        raise interrupted
     if problem:
         raise FactoryError(f"{role} agent {problem}: {(err.strip() or text.strip())[-1000:]}")
     return text

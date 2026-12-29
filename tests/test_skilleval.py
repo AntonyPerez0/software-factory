@@ -1,9 +1,11 @@
 import contextlib
 import io
+import itertools
 import json
 import shutil
 import tempfile
 import unittest
+from math import comb
 from pathlib import Path
 from unittest import mock
 
@@ -13,7 +15,7 @@ from factory import agents, skilleval
 from factory.cli import main
 from factory.gitio import Repo
 from factory.model import FactoryError
-from factory.skilleval import decide, fisher
+from factory.skilleval import ALPHA, RUNS, decide, fisher
 from factory.store import Store
 
 KIT = Path(__file__).resolve().parents[1]
@@ -33,8 +35,8 @@ def skill(name, body="", description="Use when you greet someone."):
 
 class Decide(unittest.TestCase):
     def test_a_longer_skill_must_show_a_gain(self):
-        self.assertEqual(decide(0, 6, 3, 6, longer=True), "ship")
-        self.assertEqual(decide(0, 6, 2, 6, longer=True), "inconclusive")
+        self.assertEqual(decide(0, 6, 4, 6, longer=True), "ship")
+        self.assertEqual(decide(0, 6, 3, 6, longer=True), "inconclusive")
         self.assertEqual(decide(6, 6, 6, 6, longer=True), "inconclusive")
         self.assertEqual(decide(5, 6, 4, 6, longer=True), "inconclusive")
         self.assertEqual(decide(6, 6, 2, 6, longer=True), "drop")
@@ -57,8 +59,25 @@ class Decide(unittest.TestCase):
         def smallest(n):
             return {a: next((b - a for b in range(a, n + 1) if decide(a, n, b, n, True) == "ship"), None) for a in range(n + 1)}
 
-        self.assertEqual(smallest(6), {0: 3, 1: 4, 2: 4, 3: 3, 4: None, 5: None, 6: None})
-        self.assertEqual(smallest(10), {**dict.fromkeys(range(7), 4), **dict.fromkeys(range(7, 11))})
+        self.assertEqual(smallest(6), {0: 4, 1: 5, 2: 4, 3: None, 4: None, 5: None, 6: None})
+        gains = smallest(18)
+        self.assertEqual((gains[0], gains[13], {gains[a] for a in range(14)}, {gains[a] for a in range(14, 19)}), (5, 5, {5, 6, 7}, {None}))
+
+    def test_the_chance_to_ship_a_useless_skill_stays_under_the_bar_over_all_runs(self):
+        # Exact: every way that `RUNS` runs of 6 can go when both arms pass with the same chance.
+        for p in (0.1, 0.3, 0.5, 0.7):
+            one = [comb(6, k) * p**k * (1 - p) ** (6 - k) for k in range(7)]
+            open_, shipped = {(0, 0): 1.0}, 0.0
+            for run in range(1, RUNS + 1):
+                then: dict = {}
+                for (a, b), chance in open_.items():
+                    for i, j in itertools.product(range(7), repeat=2):
+                        key = a + i, b + j
+                        then[key] = then.get(key, 0) + chance * one[i] * one[j]
+                won = {k for k in then if decide(k[0], 6 * run, k[1], 6 * run, longer=True) == "ship"}
+                shipped += sum(then.pop(k) for k in won)
+                open_ = then
+            self.assertLess(shipped, ALPHA)
 
 
 class EvalCase(RepoCase):
@@ -121,9 +140,46 @@ class Eval(EvalCase):
         head = self.change({**CASE, ".agents/skills/greet/SKILL.md": skill("greet", "Be polite.\n")})
         self.assertEqual(self.run_eval(head=head, trials=2)["verdict"], "inconclusive")
         r = self.run_eval(head=head, trials=1)
-        self.assertEqual((r["a"], r["b"]), ([0, 3], [3, 3]))
+        self.assertEqual((r["a"], r["b"], r["runs"]), ([0, 3], [3, 3], 2))
         r = self.run_eval(head=head, trials=1, slot="builder_b")
-        self.assertEqual(r["b"], [1, 1])
+        self.assertEqual((r["b"], r["runs"]), ([1, 1], 1))
+
+    def test_the_last_run_is_final(self):
+        head = self.change({**CASE, ".agents/skills/greet/SKILL.md": skill("greet")})
+        for n in range(1, RUNS + 1):
+            r = self.run_eval(head=head, trials=1)
+            self.assertEqual((r["verdict"], r["runs"], r["b"]), ("inconclusive", n, [0, n]))
+        self.seen.clear()
+        self.assertEqual(self.run_eval(head=head, trials=1), r)
+        self.assertEqual(self.seen, [])
+        # A new case makes it a new question.
+        more = {k.replace("/hello/", "/bye/"): v for k, v in CASE.items()}
+        self.assertEqual(self.run_eval(head=self.change(more, base=head), trials=1)["runs"], 1)
+
+    def test_what_shipped_is_not_run_again(self):
+        head = self.change({**CASE, ".agents/skills/greet/SKILL.md": skill("greet", "Be polite.\n")})
+        r = self.run_eval(head=head)
+        self.seen.clear()
+        self.assertEqual((self.run_eval(head=head), self.seen), (r, []))
+
+    def test_a_landed_skill_is_compared_with_no_skill_and_not_with_itself(self):
+        self.land({**CASE, ".agents/skills/greet/SKILL.md": skill("greet")})
+        r = self.run_eval(head="main", trials=2)
+        self.assertEqual((r["verdict"], r["base"], r["longer"]), ("inconclusive", None, True))
+        self.assertEqual({text for _, _, text, *_ in self.seen}, {"", skill("greet")})
+
+    def test_the_command_succeeds_only_for_ship(self):
+        self.land({**CASE, ".agents/skills/greet/SKILL.md": skill("greet", "Be polite.\n")})
+        worse = self.change({".agents/skills/greet/SKILL.md": skill("greet")})
+        out = io.StringIO()
+        with contextlib.chdir(self.root), contextlib.redirect_stdout(out):
+            self.assertEqual(main(["skill", "eval", "greet", "--head", worse, "--trials", "2"]), 1)
+            self.assertEqual(main(["skill", "eval", "greet", "--head", "main", "--trials", "2"]), 1)
+            self.assertEqual(main(["skill", "eval", "greet", "--head", "main", "--trials", "6"]), 0)
+        self.assertIn("drop: greet passed 0/2, the version on main passed 2/2", out.getvalue())
+        self.assertIn("Run 1 of at most 3.", out.getvalue())
+        self.assertIn("ship: greet passed 8/8, no skill passed 0/8", out.getvalue())
+        self.assertIn("This answer is final", out.getvalue())
 
     def test_the_agent_sees_the_project_and_nothing_about_the_measurement(self):
         self.land({".agents/skills/other/SKILL.md": skill("other")})

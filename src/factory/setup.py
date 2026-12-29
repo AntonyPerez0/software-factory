@@ -9,11 +9,11 @@ import subprocess
 from pathlib import Path
 from typing import Iterator
 
-from factory import projects
+from factory import projects, queue
 from factory.config import CONFIG_PATH, Config, parse
 from factory.gitio import Repo, main_branch
 from factory.model import FactoryError
-from factory.skilleval import IDENTITY, LINK, SKILLS, link_skills, lint
+from factory.skilleval import LINK, SKILLS, link_skills, lint
 from factory.store import Store
 
 OK, MISSING, UNKNOWN = "ok", "MISSING", "not checked"
@@ -93,14 +93,9 @@ def _skill_link(root: Path) -> tuple[str, str]:
 
 
 def _hook(repo: Repo, main: str) -> tuple[str, str]:
-    """Ask git to prepare a move of main and then abort it. Only the hook's own refusal counts."""
-    ref = f"refs/heads/{main}"
-    old = repo.run("rev-parse", "--verify", "--quiet", ref).stdout.strip()
-    if not old:
+    if not repo.ok("rev-parse", "--verify", "--quiet", f"refs/heads/{main}"):
         return MISSING, f"there is no branch {main}"
-    new = repo.git("commit-tree", f"{old}^{{tree}}", "-p", old, "-m", "probe", env=IDENTITY)
-    r = repo.run("update-ref", "--stdin", input=f"start\nupdate {ref} {new} {old}\nprepare\nabort\n")
-    if r.returncode and "only the merge queue moves" in r.stderr:
+    if queue.armed(repo) and queue.refuses(repo):
         return OK, f"git refused a trial move of {main}"
     return MISSING, f"anyone can move {main}; run `factory arm`"
 

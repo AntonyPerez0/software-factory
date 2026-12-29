@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -36,6 +37,26 @@ def read_json(path: Path) -> dict | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+
+
+@contextmanager
+def only_one(path: Path, busy: str):
+    """Hold the lock file `path`, or raise with `busy`. The OS releases the lock when the process dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as f:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise FactoryError(busy) from None
+        yield
 
 
 def _safe(key: str) -> str:
@@ -74,12 +95,13 @@ class Store:
         found = [self.task(p.stem) for p in (self.dir / "tasks").glob("[!.]*.json")]
         return sorted(found, key=lambda t: (t.priority, t.created, t.id))
 
-    def claim(self, id: str) -> bool:
-        """Exactly one caller wins. Release with `release`."""
+    def claim(self, id: str, owner: str = "") -> bool:
+        """Exactly one caller wins. Release with `release`. The claim file holds `owner`."""
         path = self.dir / "claims" / _safe(id)
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(owner)
         except FileExistsError:
             return False
         return True

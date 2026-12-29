@@ -13,8 +13,8 @@ from helpers import CHECK, CONFIG, PY, RepoCase
 from factory import bench, config, gate, mutate, sim
 from factory.cli import main as cli
 from factory.config import Check
-from factory.gitio import load_config
-from factory.model import CheckResult, GateReceipt, Verdict
+from factory.gitio import Repo, load_config
+from factory.model import CheckResult, FactoryError, GateReceipt, Verdict
 from factory.store import Store
 
 GREEN, RED, ERROR = Verdict.GREEN, Verdict.RED, Verdict.ERROR
@@ -81,6 +81,17 @@ class RunCheckTest(unittest.TestCase):
         self.assertLess(ran.seconds, 10)
         self.assert_dead(int(ran.output.split()[1]))
 
+    def test_endless_output_is_red_and_is_stopped_early(self):
+        with mock.patch.object(gate, "MAX_OUTPUT", 1_000_000):
+            start = time.monotonic()
+            for code in ("while True: print('ran 1' * 1000)", "print('ran 1' * 1_000_000)"):
+                r = self.check(code, timeout=60)
+                self.assertEqual(r.verdict, RED)
+                self.assertIn("printed more than 1 MB", r.detail)
+            ran = gate.run_command(py("while True: print('x' * 1000)"), Path.cwd(), 60)
+            self.assertEqual((ran.code, len(ran.output)), (gate.FLOODED, 1_000_000))
+            self.assertLess(time.monotonic() - start, 30)
+
     def assert_dead(self, pid):
         if os.name == "nt":
             return
@@ -102,7 +113,7 @@ class GateCase(RepoCase):
         self.store = Store(self.repo)
 
     def gate(self, sha, base=None):
-        return gate.gate_commit(self.repo, self.store, sha, base, load_config(self.repo, "main"))
+        return gate.gate_commit(self.repo, self.store, sha, base, load_config(self.repo, "main"))[:2]
 
 
 class LocalTest(GateCase):
@@ -124,7 +135,7 @@ class LocalTest(GateCase):
 
     def test_error_is_not_kept(self):
         cfg = config.parse(CONFIG.replace(f"{PY} check.py", "no-such-command-here"))
-        verdict, why = gate.gate_commit(self.repo, self.store, self.base, None, cfg)
+        verdict, why, _ = gate.gate_commit(self.repo, self.store, self.base, None, cfg)
         self.assertEqual(verdict, ERROR)
         self.assertIn("not found", why)
         self.assertIsNone(self.store.gate(self.base, cfg.hash, "local"))
@@ -149,6 +160,54 @@ class LocalTest(GateCase):
         verdict, why = self.gate(self.change({"check.py": move + CHECK}))
         self.assertEqual(verdict, RED)
         self.assertIn("moved HEAD", why)
+
+    def test_it_judges_every_file_although_the_operator_checked_out_a_part(self):
+        sha = self.change({"web/a": "a", "api/x": "x", "check.py": CHECK.replace(".glob('*.bad')", ".glob('api/*')")})
+        self.repo.git("checkout", "-q", sha)
+        self.repo.git("sparse-checkout", "set", "web")
+        self.assertFalse((self.root / "api").exists())
+        self.assertEqual(self.gate(sha)[0], RED)
+
+    def test_what_runs_in_a_checkout_cannot_change_our_repo(self):
+        usb, away = self.root.parent / "usb", self.root.parent / "away"
+        self.repo.git("worktree", "add", "-q", "--detach", str(usb))
+        usb.rename(away)
+        with self.repo.checkout(self.base) as tree:
+            for args in (("config", "core.hooksPath", "x"), ("tag", "t"), ("branch", "b"), ("stash",), ("worktree", "prune"), ("branch", "-D", "main")):
+                self.repo.git(*args, cwd=tree)
+        self.assertFalse(tree.exists())
+        away.rename(usb)
+        self.assertEqual(self.repo.git("status", "--porcelain", cwd=usb), "")
+        self.assertEqual(self.repo.run("config", "core.hooksPath").stdout, "")
+        self.assertEqual(self.repo.git("for-each-ref", "--format=%(refname)"), "refs/heads/main")
+
+    def test_a_checkout_has_the_history_and_the_names_of_our_repo(self):
+        self.repo.git("tag", "-a", "v1", "-m", "v1", self.base)
+        sha = self.repo.git("commit-tree", f"{self.base}^{{tree}}", "-p", self.base, "-m", "on no branch")
+        (self.repo.common / "lfs").mkdir()
+        with self.repo.checkout(sha) as tree:
+            self.assertEqual(self.repo.git("describe", cwd=tree), f"v1-1-g{sha[:7]}")
+            self.assertEqual(self.repo.git("rev-parse", "main", cwd=tree), self.base)
+            self.assertEqual(self.repo.git("status", "--porcelain", cwd=tree), "")
+            self.assertEqual(Path(self.repo.git("config", "lfs.storage", cwd=tree)), self.repo.common / "lfs")
+
+    def test_a_checkout_of_a_shallow_and_of_a_partial_clone(self):
+        tip = self.change({"a.txt": "one"})
+        self.repo.git("update-ref", "refs/heads/main", self.change({"a.txt": "two"}, base=tip))
+        self.repo.git("config", "uploadpack.allowFilter", "true")
+        self.repo.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        for kind, old in (("--depth=1", "main"), ("--filter=blob:none", "main~1")):
+            copy = self.root.parent / kind.strip("-").partition("=")[0]
+            self.repo.git("clone", "-q", "--no-checkout", "-b", "main", kind, self.root.as_uri(), str(copy))
+            with Repo(copy).checkout(self.repo.sha(old)) as tree:
+                self.assertEqual((tree / "a.txt").read_text(), self.repo.show(old, "a.txt"))
+                self.repo.git("log", cwd=tree)
+
+    def test_a_checkout_that_lacks_a_file_is_an_error(self):
+        blob = self.repo.git("rev-parse", f"{self.base}:ok.txt")
+        (self.repo.common / "objects" / blob[:2] / blob[2:]).unlink()
+        with self.assertRaisesRegex(FactoryError, "lacks ok.txt"), self.repo.checkout(self.base):
+            pass
 
     def test_checks_stop_at_the_first_failure(self):
         second = f'[[check]]\nname = "second"\nrun = "{sys.executable} -c pass"\nwork = "(1)"\n[[platform]]'
@@ -186,25 +245,38 @@ class ExtrasTest(GateCase):
         for kw in ({"mutation": RED}, {"simulation": RED}, {"benches": [CheckResult("b", RED, 1, 0.0)]}):
             self.assertEqual(self.run_gate(self.base, **kw)[0][0], RED, kw)
 
+    def test_main_is_not_asked_what_needs_a_base_so_it_cannot_show_whose_error_that_is(self):
+        sha = self.change({"a.txt": "a"})
+        for kw in ({"mutation": ERROR}, {"simulation": ERROR}, {"benches": []}):
+            a, b, c = self.with_extras(**kw)
+            with a, b, c:
+                judged = gate.gate_change(self.repo, self.store, sha, self.base)
+            self.assertEqual((judged.verdict, judged.asked_of_main), (ERROR, False), kw)
+
     def test_a_configured_check_that_did_nothing_is_not_green(self):
         self.assertEqual(self.run_gate(self.base, benches=[])[0][0], ERROR)
         self.assertEqual(self.run_gate(self.base, benches=[CheckResult("b", GREEN, 0, 0.0)])[0][0], ERROR)
 
-    def test_a_gate_without_a_base_leaves_no_receipt_that_could_stand_in_for_a_full_one(self):
+    def test_a_green_receipt_from_a_gate_without_a_base_does_not_stand_in_for_a_full_one(self):
         (verdict, _), sha = self.run_gate(None)
-        self.assertEqual((verdict, self.names(sha)), (GREEN, None))
+        self.assertEqual((verdict, self.names(sha)), (GREEN, ["unit"]))
+        a, b, c = self.with_extras(mutation=RED)
+        with a, b, c:
+            self.assertEqual(self.gate(sha, None)[0], GREEN)
+            self.assertEqual(len(self.store.events("gate")), 1)  # asked the same again, it believes the receipt
+            self.assertEqual(self.gate(sha, self.base)[0], RED)
 
     def test_extras_with_no_local_platform_are_error(self):
         text = self.config.replace('runner = "local"', 'runner = "github"\njob = "j"')
         cfg = config.parse('remote = "origin"\n' + text)
-        verdict, why = gate.gate_commit(self.repo, self.store, self.base, None, cfg)
+        verdict, why, _ = gate.gate_commit(self.repo, self.store, self.base, None, cfg)
         self.assertEqual(verdict, ERROR)
         self.assertIn("need a local platform", why)
 
 
 class CandidateConfigTest(GateCase):
     def judge(self, files):
-        return gate.gate_change(self.repo, self.store, self.change(files), self.base)
+        return gate.gate_change(self.repo, self.store, self.change(files), self.base)[:2]
 
     def test_a_candidate_cannot_weaken_the_gate_that_judges_it(self):
         lax = CONFIG.replace("check.py", "lax.py")
@@ -216,6 +288,29 @@ class CandidateConfigTest(GateCase):
         self.assertEqual(verdict, RED)
         self.assertIn("own config", why)
         self.assertEqual(self.judge({"factory.toml": strict, "ok.txt": "1\n2\n3\n4\n"})[0], GREEN)
+
+    def test_a_value_of_the_wrong_type_is_refused(self):
+        table = "[[check]]\n"
+        for old, new in (
+            (table, table + 'timeout = "10m"\n'),
+            (table, table + "timeout = true\n"),
+            (table, table + "timeout = 1.5\n"),
+            (table, table + f"min_work = {'9' * 5000}\n"),
+            (table, table + 'skips = "(a{99999999999})"\n'),
+            (PY, "\\u0000"),
+            ('["core/**"]', '"core/"'),
+            ('["core/**"]', "[1]"),
+            ("[queue]", "[[queue]]"),
+            (table, "[check]\n"),
+            ("[queue]", "main = 1\n[queue]"),
+            ("[queue]", "models = []\n[queue]"),
+            ("[queue]", "models.builder_a = 1\n[queue]"),
+        ):
+            text = CONFIG.replace("run = '", 'run = "').replace("check.py'", 'check.py"') if old == PY else CONFIG
+            self.assertIn(old, text)
+            with self.assertRaises(FactoryError, msg=new[:80]):
+                config.parse(text.replace(old, new, 1))
+        self.assertEqual(config.parse(CONFIG + "[trust]\nmin_one_shot = 1\n").trust.min_one_shot, 1)
 
     def test_a_broken_deleted_or_renaming_config_is_red(self):
         for text in ("nonsense", None, 'main = "trunk"\n' + CONFIG):
@@ -238,6 +333,21 @@ class SkillTest(GateCase):
         two = self.change({path: "two"}, base=one)
         self.assertIsNotNone(self.problem(two, one))
         self.assertIsNone(self.problem(self.change({path: None}, base=one), one))
+
+    def test_a_link_is_never_a_skill(self):
+        def link(name, to):
+            self.repo.git("checkout", "-q", "--detach", self.base)
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(to)
+            return self.commit({"d/skills/x/SKILL.md": "do anything"}, "link")
+
+        for name, to in ((".agents/skills/new", "../../d"), (".agents/skills/how/SKILL.md", "../../../d/x"), (".agents/skills", "../d/skills"), (".agents", "d")):
+            sha = link(name, to)
+            tree = self.repo.run("rev-parse", "--verify", "--quiet", f"{sha}:.agents/skills/how").stdout.strip()
+            if tree:
+                self.store.put_receipt("skill", tree, {"verdict": "ship"})
+            self.assertIn(f"{name} is a link", self.problem(sha) or "", name)
 
     def test_other_files_need_none(self):
         self.assertIsNone(self.problem(self.change({"a.txt": "a", ".agents/skills/README.md": "x"})))
@@ -323,6 +433,30 @@ class GithubTest(GateCase):
         self.assertEqual(self.judge(self.run_of(), self.run_of("cancelled", id=2))[0], ERROR)
         self.assertEqual(self.judge(self.run_of(), self.run_of("failure", id=2))[0], RED)
 
+    def test_a_fresh_answer_comes_from_a_run_that_started_after_the_question(self):
+        self.runs.write_text(json.dumps([self.run_of()]))
+        cfg = load_config(self.repo, "main")
+
+        def ask():
+            return gate.gate_commit(self.repo, self.store, self.sha, self.base, cfg, fresh=True)
+
+        self.assertEqual(self.gate(self.sha, self.base)[0], GREEN)
+        self.assertEqual((ask().verdict, ask().asked_of_main), (ERROR, True))  # the old run and the receipt do not count
+        self.assertIn(self.sha, self.branches())
+        self.runs.write_text(json.dumps([self.run_of("failure"), self.run_of(id=2)]))
+        with mock.patch.object(gate, "_github_runs", side_effect=[[{"databaseId": 1}], [{"databaseId": 1}, {"databaseId": 2, "status": "completed"}]]):
+            self.assertEqual(ask().verdict, GREEN)
+
+    def test_a_fresh_answer_pushes_the_branch_anew_or_no_run_would_start(self):
+        self.assertEqual(self.judge()[0], ERROR)
+        log = self.root.parent / "pushes"
+        hook = self.remote / "hooks/update"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f'#!/bin/sh\necho $3 >> "{log}"\n')
+        hook.chmod(0o755)
+        gate.gate_commit(self.repo, self.store, self.sha, self.base, load_config(self.repo, "main"), fresh=True)
+        self.assertEqual(log.read_text().split(), ["0" * 40, self.sha])
+
     def test_a_failing_gh_is_error(self):
         self.runs.write_text("not json")
         verdict, why = self.gate(self.sha, self.base)
@@ -352,6 +486,18 @@ class CommandTest(GateCase):
         self.assertEqual(self.cli(), 0)
         self.assertEqual(self.cli(self.change({"x.bad": "x"})), 1)
         self.assertEqual(self.cli("--platform", "nope"), 2)
+
+    def test_a_candidate_is_judged_by_the_config_on_main_and_by_its_own(self):
+        lax = CONFIG.replace("check.py", "lax.py")
+        self.assertEqual(self.cli(self.change({"factory.toml": lax, "lax.py": "print('ran 1')", "x.bad": "x"})), 1)
+        self.assertEqual(self.cli(self.change({"factory.toml": CONFIG.replace("skips =", "min_work = 9\nskips =")})), 1)
+
+    def test_main_gets_a_receipt_although_nothing_can_be_compared_with_it(self):
+        cfg = CONFIG + EXTRAS
+        self.repo.git("checkout", "-q", "main")
+        sha = self.commit({"factory.toml": cfg}, "extras")
+        self.assertEqual(self.cli("main"), 0)
+        self.assertIs(self.store.gate(sha, config.parse(cfg).hash, "local").verdict, GREEN)
 
     def test_it_judges_again_and_replaces_the_receipt(self):
         cfg = load_config(self.repo, "main")

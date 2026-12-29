@@ -30,7 +30,8 @@ MAX_AGENTS_LINES = 40
 TRIALS = 6
 PARALLEL = 4
 GRADE_TIMEOUT = 300
-ALPHA = 0.1
+ALPHA = 0.1  # how often a skill that does nothing may ship, over all the runs below together
+RUNS = 3  # each run looks at the counts again, so each gets an equal share of ALPHA
 IDENTITY = {f"GIT_{role}_{part}": "factory" for role in ("AUTHOR", "COMMITTER") for part in ("NAME", "EMAIL")}  # scratch commits
 # Any of these in a prompt or a path tells the agent that it is being measured.
 LEAKS = re.compile(
@@ -101,21 +102,26 @@ def fisher(a_pass: int, a_n: int, b_pass: int, b_n: int) -> float:
 def decide(a_pass: int, a_n: int, b_pass: int, b_n: int, longer: bool) -> str:
     """Return ship, drop or inconclusive for skill version B against version A.
 
-    A longer skill must show a gain with p < 0.1. A shorter or equal one must not pass less often.
-    Small runs see only large effects. With 6 trials an arm, the smallest gain that ships is 3 more passes
-    (0/6 to 3/6, or 3/6 to 6/6), and from 1/6 or 2/6 it takes 4 more. With 10 trials it is 4 more (0/10 to
-    4/10, or 6/10 to 10/10). If A already passes 4 of 6 or 7 of 10, no result can ship: write a harder case.
-    The rule for shorter text has no significance test. "ship" there means that no loss was seen, and a
-    real loss of one pass in six goes unseen about a third of the time at 6 trials.
+    A longer skill must show a gain with p < 0.1 / 3, because it may be judged after each of 3 runs. A shorter or
+    equal one must not pass less often. Small runs see only large effects. With 6 trials an arm, the smallest gain
+    that ships is 4 more passes (0/6 to 4/6, or 2/6 to 6/6). With 18, after 3 runs, it is 5 to 7 more (0/18 to 5/18,
+    or 13/18 to 18/18). If A already passes 3 of 6 or 14 of 18, no result can ship: write a harder case.
+    The rule for shorter text has no significance test. "ship" there means that no loss was seen, and a real loss
+    of one pass in six goes unseen about a third of the time in one run of 6 trials, and more often over 3 runs.
     When neither version ever passes, the cases cannot show a loss, so the answer is inconclusive.
     """
     if not a_n or not b_n or a_pass == b_pass == 0:
         return "inconclusive"
     if not longer:
         return "ship" if b_pass * a_n >= a_pass * b_n else "drop"
-    if fisher(a_pass, a_n, b_pass, b_n) < ALPHA:
+    if fisher(a_pass, a_n, b_pass, b_n) < ALPHA / RUNS:
         return "ship"
-    return "drop" if fisher(b_pass, b_n, a_pass, a_n) < ALPHA else "inconclusive"
+    return "drop" if fisher(b_pass, b_n, a_pass, a_n) < ALPHA / RUNS else "inconclusive"
+
+
+def settled(receipt: dict) -> bool:
+    """Whether running the same comparison again may not change this answer."""
+    return receipt["verdict"] == "ship" or receipt.get("runs", 1) >= RUNS
 
 
 # -- trials
@@ -266,24 +272,27 @@ def _size(skill: Path) -> int:
 def eval_skill(repo: Repo, store: Store, name: str, head: str | None = None, trials: int | None = None, slot: str = "builder_a") -> dict:
     """Compare the edited skill with the one on main, and write a receipt for the edited skill's tree.
 
-    A skill that main already has, or that is new, is compared with no skill at all. Running again on the
-    same versions, cases and model adds to the earlier counts, so repeating a run cannot pick a lucky one.
+    A skill that main already has, or that is new, is compared with no skill at all. Running again on the same
+    versions, cases and model adds to the earlier counts. After `RUNS` runs, or once it ships, the answer is final and
+    comes back without a run, so nobody can repeat it until it is lucky. Another version, case or model starts at zero.
     """
     main = _main(repo)
     model = _model(repo, main, slot)
     head = repo.sha(head) if head else snapshot(repo)
+    tree, base = (tree_sha(repo, rev, f"{SKILLS}/{name}") for rev in (head, main))
+    base = None if base == tree else base
+    same = {"skill": name, "base": base, "suite": tree_sha(repo, head, f"{SUITES}/{name}"), "models": [model.name]}
+    prior = tree and store.receipt("skill", tree)
+    if not prior or any(prior.get(k) != v for k, v in same.items()):
+        prior = {"a": [0, 0], "b": [0, 0], "runs": 0}
+    elif settled(prior):
+        return prior
     with _edited(repo, name, head) as (new, cases, tree), repo.checkout(main) as old:
-        base = tree_sha(repo, main, f"{SKILLS}/{name}")
-        base = None if base == tree else base
         a, b = (old / SKILLS / name if base else None), new / SKILLS / name
         keep = store.dir / "trials" / tree[:12]
         got = run_arms(store, model, cases, new / SKILLS, name, {"a": a, "b": b}, trials, keep)
         longer = base is None or _size(b) > _size(a)
-    same = {"skill": name, "base": base, "suite": tree_sha(repo, head, f"{SUITES}/{name}"), "models": [model.name]}
-    (a_pass, a_n), (b_pass, b_n) = got["a"], got["b"]
-    prior = store.receipt("skill", tree) or {}
-    if all(prior.get(k) == v for k, v in same.items()):
-        a_pass, a_n, b_pass, b_n = a_pass + prior["a"][0], a_n + prior["a"][1], b_pass + prior["b"][0], b_n + prior["b"][1]
+    (a_pass, a_n), (b_pass, b_n) = (map(sum, zip(got[arm], prior[arm])) for arm in "ab")
     receipt = {
         **same,
         "verdict": decide(a_pass, a_n, b_pass, b_n, longer),
@@ -291,6 +300,7 @@ def eval_skill(repo: Repo, store: Store, name: str, head: str | None = None, tri
         "b": [b_pass, b_n],
         "p": round(fisher(a_pass, a_n, b_pass, b_n), 4),
         "longer": longer,
+        "runs": prior.get("runs", 1) + 1,
         "at": time.time(),
     }
     store.put_receipt("skill", tree, receipt)
@@ -346,6 +356,10 @@ def cmd_eval(args) -> int:
     r = eval_skill(repo, store, args.name, args.head, args.trials, args.model)
     against = "the version on main" if r["base"] else "no skill"
     print(f"{r['verdict']}: {args.name} passed {r['b'][0]}/{r['b'][1]}, {against} passed {r['a'][0]}/{r['a'][1]}, p={r['p']}, {r['models'][0]}")
+    if settled(r):
+        print("This answer is final for this exact skill, its cases and the model. Change one of them to measure again.")
+    else:
+        print(f"Run {r['runs']} of at most {RUNS}. Another run adds to these counts.")
     print(f"Read the outputs in {store.dir / 'trials'} before you trust the count.")
     return 0 if r["verdict"] == "ship" else 1
 

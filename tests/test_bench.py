@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from factory import bench
-from factory.bench import Invalid, bench_checks, compare, decide, measure, paired_p
+from factory.bench import Invalid, bench_checks, compare, decide, measure, named_in, paired_p
 from factory.config import Bench
 from factory.model import Verdict
 
@@ -170,6 +170,48 @@ class Compare(RepoCase):
         self.assertEqual((r.base, r.head, r.verdict), (tuple(base), tuple(head), "same"))
         self.assertIn("within the noise", str(r))
 
+    def scripted(self, seconds, prints):
+        """compare and bench_checks when each side takes `seconds` and prints the next of `prints`, for base and head."""
+        def run(cmd, cwd, metric, timeout):
+            side = not (cwd / "base").exists()
+            turn[side] += 1
+            return seconds[side] + turn[side] / 1000, prints[side][turn[side] % len(prints[side])]
+
+        out = []
+        with mock.patch.object(bench, "measure", run):
+            for judge in (lambda: compare(self.repo, self.old, self.new(), self.bench()), lambda: bench_checks(self.repo, self.old, self.new(), [self.bench()])[0]):
+                turn = [0, 0]
+                out.append(judge())
+        return out
+
+    def test_less_work_is_not_speed(self):
+        for prints in (("a", "b"), ("a", "ab"), ("ab", "ab")):
+            with self.subTest(prints):
+                r, gate = self.scripted((2.0, 1.0), prints)
+                self.assertEqual(r.verdict, "invalid")
+                self.assertIn("it would be faster, but", r.reason)
+                # An ordinary change may print something new. The gate says so and does not block it.
+                self.assertEqual((gate.verdict, gate.work), (Verdict.GREEN, 12), gate.detail)
+                self.assertIn("may not have done the same work", gate.detail)
+        self.assertEqual(self.scripted((2.0, 1.0), ("a", "a"))[0].verdict, "faster")
+
+    def test_a_slowdown_is_red_whatever_is_printed(self):
+        r, gate = self.scripted((1.0, 2.0), ("a", "b"))
+        self.assertEqual((r.verdict, gate.verdict), ("slower", Verdict.RED))
+
+    def test_the_files_a_command_names(self):
+        paths = ["bench/parse.py", "src/parse.py", "bench/data.txt", "bench/run.sh", "a b.py"]
+        for run, named in {
+            "python3 bench/parse.py": ["bench/parse.py"],
+            "python3 ./bench/parse.py --n=5": ["bench/parse.py"],
+            "python3 -m bench.parse": ["bench/parse.py"],
+            "cd bench && ./run.sh <data.txt; echo 'done'": ["bench/data.txt", "bench/run.sh"],
+            "bench\\parse.py": ["bench/parse.py"],
+            "python3 -c 'import parser'": [],
+        }.items():
+            with self.subTest(run):
+                self.assertEqual(named_in(run, paths), named)
+
     def test_what_cannot_be_judged_is_error_and_names_the_side(self):
         failing = self.new(**{"work.py": "print('x'); raise SystemExit(1)"})
         cases = {
@@ -185,17 +227,25 @@ class Compare(RepoCase):
                 self.assertEqual((r.verdict, r.work), (Verdict.ERROR, 0), r.detail)
                 self.assertRegex(r.detail, why)
 
-    def test_command_calls_more_cpu_slower_and_prints_the_comparison(self):
-        sha = self.new("10 0.12")
+    def command(self, base, head):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.root)
         parser = argparse.ArgumentParser()
         bench.register(parser.add_subparsers())
-        args = parser.parse_args(["bench", "work", "--base", self.old, "--head", sha])
+        args = parser.parse_args(["bench", "work", "--base", base, "--head", head])
         with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(args.func(args), 1)
+            return args.func(args), out.getvalue()
+
+    def test_command_fails_when_it_cannot_judge(self):
+        code, out = self.command(self.old, self.new(**{"work.py": "raise SystemExit(1)"}))
+        self.assertEqual(code, 2)
+        self.assertIn("work: invalid (head ", out)
+
+    def test_command_calls_more_cpu_slower_and_prints_the_comparison(self):
+        code, out = self.command(self.old, self.new("10 0.12"))
+        self.assertEqual(code, 1)
         for part in ("work: slower", "base median", "head median", "range", "ratio", "p 0.0", "metric cpu", "order ABBAABBAABBA"):
-            self.assertIn(part, out.getvalue())
+            self.assertIn(part, out)
 
 
 if __name__ == "__main__":

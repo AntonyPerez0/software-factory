@@ -69,12 +69,20 @@ class Stats(RepoCase):
         self.store.save_task(Task("t1", "t", "", "performance-engine"))
         self.land("e1", {"a": "1"}, task="t1")
         self.land("e2", {"a": "2"})
-        self.emit("bounce", entry="e3", reason="red")
-        self.emit("bounce", ago=9 * DAY, entry="e4", reason="red")
-        self.emit("review", task="t1", findings=[{"live": True}, {"live": False}])
+        self.emit("bounce", entry="e3", reason="red", cause="gate")
+        self.emit("bounce", ago=9 * DAY, entry="e4", reason="red", cause="gate")
+        for cause in ("conflict", "conflict", "dropped"):
+            self.emit("bounce", entry="e5", reason="x", cause=cause)
+        self.emit("bounce", entry="e6", reason="from before causes were recorded")
+        found = {"sha": "s1", "title": "Off by one", "live": True}
+        self.emit("review", task="t1", findings=[found, {**found, "title": "advice", "live": False}])
+        self.emit("review", task="t1", findings=[{**found, "title": "off by one"}])
         rows = self.rows()
         self.assertEqual(rows["tasks done"], "1")
-        self.assertTrue(rows["caught before main"].startswith("2 (1 bounces, 1 review"))
+        self.assertEqual(rows["caught before main"], "2 (1 bounces by a red gate, 1 review findings with a live repro)")
+        self.assertEqual(rows["other bounces"], "conflict 2, dropped 1, unknown 1")
+        self.emit("review", task="t2", findings=[{**found, "sha": "s2"}])
+        self.assertTrue(self.rows()["caught before main"].startswith("3 (1 bounces by a red gate, 2 review"))
         self.assertEqual(rows["by project"], "performance-engine 1, no task 1")
 
     def test_agents(self):

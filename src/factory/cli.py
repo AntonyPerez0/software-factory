@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import importlib
 import os
+import signal
 import sys
+import threading
 
 from factory.model import FactoryError
 
@@ -14,7 +16,16 @@ MODULES = ("setup", "gate", "queue", "mutate", "sim", "bench", "blinded", "proje
 OPERATOR_ONLY = ("idea", "coordinate", "work", "build", "review", "approve", "submit", "revert", "queue", "skill eval", "skill ablate", "audit")
 
 
+def _stop_like_ctrl_c() -> None:
+    """Agents run in their own sessions, so only our own clean-up can stop them. A signal that would just end us skips it."""
+    if threading.current_thread() is threading.main_thread():
+        for sig in filter(None, (getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP"))):
+            if signal.getsignal(sig) is signal.SIG_DFL:  # nohup ignores SIGHUP, and that must hold
+                signal.signal(sig, signal.default_int_handler)
+
+
 def main(argv: list[str] | None = None) -> int:
+    _stop_like_ctrl_c()
     parser = argparse.ArgumentParser(prog="factory", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name in MODULES:

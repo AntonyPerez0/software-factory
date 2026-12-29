@@ -8,7 +8,7 @@ from unittest import mock
 
 from factory.config import Mutation
 from factory.model import Verdict
-from factory.mutate import mutation_check
+from factory.mutate import carried_waivers, mutation_check
 
 PASS = "exit 0"
 CALC = "def grade(n):\n    if n >= 50:\n        return 'pass'\n    return 'fail'\n"
@@ -115,6 +115,86 @@ class Judging(MutateCase):
         self.assertIn("no mutable", self.check(self.change({})).detail)
 
 
+    def test_a_planted_bug_that_leaves_something_behind_is_error(self):
+        # A failing run never removes the lock, so every later run fails, and nothing asserts on fee().
+        app = "import pathlib\nLOCK = pathlib.Path('app.lock')\ndef rate():\n    if LOCK.exists():\n        raise SystemExit('locked')\n    LOCK.touch()\n    return 3\ndef fee(n):\n    return n * 2 + 1\n"
+        test = "import app\nassert app.rate() == 3\napp.LOCK.unlink()\napp.fee(1)\n"
+        base = self.change({".gitignore": "*.lock\n"})
+        r = self.check(self.change({"app.py": app, "t.py": test}, base=base), f"{PY} t.py", ["app.py"], base=base)
+        self.assertEqual((r.verdict, r.work), (Verdict.ERROR, 0), r.detail)
+        self.assertIn("left something behind", r.detail)
+
+    def test_other_languages_are_left_alone_and_named(self):
+        prose = {"README.md": "Run this and that.\n", "a.css": ".a { z-index: 10 }\n", "lock.json": '{"v": 3}\n', "Makefile": "x = 1\n"}
+        r = self.check(self.change(prose), "exit 1", ["*"])
+        self.assertEqual((r.verdict, r.work), (Verdict.GREEN, 1), r.detail)
+        self.assertIn("No bug was planted in Makefile, README.md, a.css, lock.json:", r.detail)
+        r = self.check(self.change({**prose, "calc.py": CALC, "t.py": STRONG}), f"{PY} t.py", ["*[!t].py", "*.md"])
+        self.assertEqual((r.verdict, r.work), (Verdict.GREEN, 4), r.detail)
+        self.assertIn("No bug was planted in README.md:", r.detail)
+
+    def test_an_attribute_cannot_hide_a_change(self):
+        sha = self.change({"calc.py": CALC})
+        (self.repo.common / "info").mkdir(exist_ok=True)
+        (self.repo.common / "info/attributes").write_text("*.py -diff\n", encoding="utf-8")
+        self.assertEqual(self.check(sha).detail.count("survived calc.py"), 4)
+
+
+class Landings(MutateCase):
+    """What the queue judges: several entries, each one commit, stacked on main."""
+
+    def land(self, name, files, base, body=""):
+        return self.change(files, f"{name}\n\n{body}\n\nFactory-Entry: {name}", base=base)
+
+    def survivors(self, sha, prefix, **kw):
+        return [s for s in self.check(sha, **kw).detail.splitlines() if s.startswith(f"survived {prefix}")]
+
+    def test_what_lands_after_an_entry_does_not_change_the_bugs_planted_for_it(self):
+        one = self.land("one", {"a.py": "".join(f"a{i} = {i}\n" for i in range(40))}, self.base)
+        alone = self.survivors(one, "a.py", max_mutants=5)
+        self.assertEqual(len(alone), 5)
+        for k in range(4):
+            two = self.land("two", {"b.py": f"b = {k}\nc = 9\n"}, one)
+            three = self.land("three", {"c.py": "c = 1\n"}, two)
+            self.assertEqual(self.survivors(three, "a.py", max_mutants=5), alone)
+            self.assertEqual(len(self.survivors(three, "b.py", max_mutants=5)), 2)  # each entry has its own max_mutants
+
+    def test_the_same_change_gets_the_same_bugs_wherever_it_is_stacked(self):
+        body = "".join(f"a{i} = {i}\n" for i in range(40))
+        got = []
+        for before in ("", "# one\n" * 9):
+            base = self.land("zero", {"a.py": before + "z = 0\n"}, self.base)
+            sha = self.land("one", {"a.py": before + "z = 0\n" + body}, base)
+            got.append([s.split(": ", 1)[1] for s in self.survivors(sha, "a.py", base=base, max_mutants=5)])
+        self.assertEqual(got[0], got[1])
+
+    def test_a_bug_and_its_waiver_follow_the_line_that_a_later_entry_moved(self):
+        body = "Mutant-Equivalent: calc.py:2 marks are whole tens"
+        one = self.land("one", {"calc.py": CALC, "t.py": WEAK}, self.base, body)
+        two = self.land("two", {"calc.py": "import os\nimport sys\n" + CALC}, one)
+        r = self.check(two, f"{PY} t.py", ["calc.py"])
+        self.assertEqual((r.verdict, r.work), (Verdict.GREEN, 2), r.detail)
+        self.assertIn("waived calc.py:2: `if n >= 50:` -> `if n > 50:`", r.detail)
+        # The waiver of one entry says nothing about the same line number in another.
+        two = self.land("two", {"calc.py": "x = 1\ny = 2\n" + CALC}, one)
+        self.assertIn("survived calc.py:2: `y = 2` -> `y = 3`", self.check(two, f"{PY} t.py", ["calc.py"]).detail)
+
+    def test_a_line_belongs_to_the_last_entry_that_changed_it(self):
+        one = self.land("one", {"a.py": "x = 1\ny = 2\nz = 3\n"}, self.base)
+        two = self.land("two", {"a.py": 'x = 7\nN = """\ny = 2\n"""\nz = 3\n'}, one)
+        self.assertEqual(
+            sorted(self.survivors(two, "a.py")),
+            ["survived a.py:1: `x = 7` -> `x = 8`", "survived a.py:3: `z = 3` -> `z = 4`"],
+        )
+
+    def test_a_carried_waiver_names_the_line_it_has_after_the_move(self):
+        base = self.change({"calc.py": "\n" + CALC})
+        head = self.change({"calc.py": "\n" + CALC.replace("50", "60")}, "x\n\nMutant-Equivalent: calc.py:3 whole tens\nMutant-Equivalent: ../gone.py:4 why", base=base)
+        new = self.change({"calc.py": "import os\n\n\n" + CALC.replace("50", "60")}, base=base)
+        self.assertEqual(carried_waivers(self.repo, base, head, new), "Mutant-Equivalent: calc.py:5 whole tens\nMutant-Equivalent: ../gone.py:4 why")
+        self.assertEqual(carried_waivers(self.repo, head, head, new), "")
+
+
 class Waivers(MutateCase):
     FILES = {"calc.py": CALC, "t.py": WEAK}
 
@@ -133,6 +213,10 @@ class Waivers(MutateCase):
         first = self.change(self.FILES, "one\n\nMutant-Equivalent: calc.py:2 marks are whole tens")
         r = self.check(self.change({"other.txt": "x"}, "two", base=first), f"{PY} t.py", ["calc.py"])
         self.assertEqual(r.verdict, Verdict.GREEN, r.detail)
+
+    def test_green_with_every_bug_waived_still_counts_as_work(self):
+        r = self.check(self.change({"a.py": "x = 1\n"}, "x\n\nMutant-Equivalent: a.py:1 unused"))
+        self.assertEqual((r.verdict, r.work), (Verdict.GREEN, 1), r.detail)
 
     def test_other_line_or_no_reason_waives_nothing(self):
         for trailer in ("calc.py:3 wrong line", "calc.py:2", "calc.py:2 ", "other.py:2 wrong file"):

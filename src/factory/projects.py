@@ -69,16 +69,18 @@ def describe(task: Task) -> str:
 
 
 @contextmanager
-def claimed(store: Store, id: str):
+def claimed(store: Store, id: str, owner: str = ""):
     """Yield whether this process now holds `id`. A holder keeps its claim file fresh. A stale claim is
-    superseded by the next number and never deleted, because deleting could hit a claim made just now."""
+    superseded by the next number and never deleted, because deleting could hit a claim made just now.
+    `owner` names a role that only one process can have at a time, so an older claim of that role is dead at any age."""
     n = 0
-    while not store.claim(key := f"{id}.{n}"):
+    while not store.claim(key := f"{id}.{n}", owner):
+        path = store.dir / "claims" / key
         try:
-            age = time.time() - (store.dir / "claims" / key).stat().st_mtime
+            dead = time.time() - path.stat().st_mtime >= STALE or owner and path.read_text(encoding="utf-8") == owner
         except FileNotFoundError:  # released since
-            age = 0
-        if age < STALE:
+            dead = False
+        if not dead:
             yield False
             return
         n += 1
@@ -117,10 +119,11 @@ def _workable(store: Store, task: Task, retry: bool) -> bool:
     return task.state in (TaskState.OPEN, TaskState.CLAIMED) or retry and task.state in (TaskState.FAILED, TaskState.HELD)
 
 
-def work_task(repo: Repo, store: Store, id: str, submit: bool | None = None, retry: bool = False) -> Task | None:
+def work_task(repo: Repo, store: Store, id: str, submit: bool | None = None, retry: bool = False, owner: str = "") -> Task | None:
     """Build one task and submit it. Returns None if it is not available. `submit` None means: when its
-    source may land work unattended. `retry` also takes tasks that failed or are held."""
-    with claimed(store, id) as mine:
+    source may land work unattended. `retry` also takes tasks that failed or are held. A held commit that
+    only lacks a reviewer's answer is reviewed again, not built again. For `owner` see `claimed`."""
+    with claimed(store, id, owner) as mine:
         task = store.task(id)
         if not mine or not _workable(store, task, retry):
             return None
@@ -133,6 +136,11 @@ def work_task(repo: Repo, store: Store, id: str, submit: bool | None = None, ret
         if task.project == PERF and target is None:
             return stop(TaskState.FAILED, f"a {PERF} task must name a bench in factory.toml, not {task.bench!r}")
 
+        if task.state is TaskState.HELD and task.head and blinded.approved(store, task.head, cfg.queue.reviews_required) is None:
+            if why := blinded.review_commit(repo, store, task.head, repo.sha(f"{task.head}^")).reason:
+                return stop(TaskState.HELD, why)
+            task = store.save_task(replace(task, state=TaskState.CLAIMED))
+
         built = task.head and task.state in (TaskState.CLAIMED, TaskState.SUBMITTED)
         if not built:
             task = store.save_task(replace(task, state=TaskState.CLAIMED, head=None))
@@ -142,6 +150,9 @@ def work_task(repo: Repo, store: Store, id: str, submit: bool | None = None, ret
                 return task
 
         if task.project == PERF:
+            # Each side runs its own copy, so a change to the benchmark compares two different things.
+            if own := bench.named_in(target.run, repo.changed(f"{task.head}^", task.head)):
+                return stop(TaskState.FAILED, f"not submitted: it changes {', '.join(own)}, which {target.name} runs. Change a benchmark in a task of its own")
             result = bench.compare(repo, repo.sha(f"{task.head}^"), task.head, target)
             task = store.save_task(replace(task, note=_noted(task, str(result))))
             if result.verdict != "faster":
@@ -264,7 +275,8 @@ def _state(store: Store) -> str:
 
 
 def coordinate(repo: Repo, store: Store, slot: str = "builder_a", goal: str = STANDING_GOAL) -> tuple[list[Task], str]:
-    """One coordinator turn. Returns the tasks it filed, in its order, and its report.md if it wrote one."""
+    """One coordinator turn. Returns the tasks it asked for, most urgent first, and its report.md if it wrote one.
+    A title that an unfinished task already has means that task. Leaving it out would read as nothing left to do."""
     base = repo.sha(main_branch(repo))
     cfg = blinded.models_config(repo, base)
     benches = tuple(b.name for b in cfg.benches)
@@ -279,15 +291,13 @@ def coordinate(repo: Repo, store: Store, slot: str = "builder_a", goal: str = ST
             raise FactoryError(f"the coordinator left no readable tasks.json: {e}") from None
         report = tmp / "report.md"
         said = report.read_text(encoding="utf-8", errors="replace") if report.is_file() else ""
-    known = {t.title.casefold() for t in store.tasks() if t.state not in FINISHED and t.project in ENGINES}
-    filed = []
-    for t in parse_tasks(text, benches):
+    known = {t.title.casefold(): t for t in store.tasks() if t.state not in FINISHED and t.project in ENGINES}
+    asked: dict[str, Task] = {}
+    for t in sorted(parse_tasks(text, benches), key=lambda t: t["priority"]):
         title = " ".join(t["title"].split())
-        if title.casefold() in known or len(filed) == COORDINATOR_CAP:
-            continue
-        known.add(title.casefold())
-        filed.append(add_task(store, title, t["body"], t["project"], t["priority"], "coordinator", t.get("bench")))
-    return filed, said
+        if (key := title.casefold()) not in asked and len(asked) < COORDINATOR_CAP:
+            asked[key] = known.get(key) or add_task(store, title, t["body"], t["project"], t["priority"], "coordinator", t.get("bench"))
+    return list(asked.values()), said
 
 
 # commands

@@ -31,9 +31,9 @@ Write the idea out in full, with the choices from step 1, because the agents see
 
     factory idea "..."
 
-It plans, builds, reviews, tests, and lands each step, then checks the result against the idea. It stops at $25 of reported cost. Raise that with `--max-usd` only when the operator agrees to the amount. Tell them in one line what is planned, and again when something lands or fails.
+It plans, builds, reviews, tests, and lands each step, then checks the result against the idea. It stops at $25. A run that reports no cost is charged an estimate, and the summary says how many were. Raise the limit with `--max-usd` only when the operator agrees to the amount. Tell them in one line what is planned, and again when something lands or fails.
 
-If it stops, read the reason. Fix what blocks it, such as a missing tool or a wrong check, then run `factory idea --resume`. Never weaken a check, edit `.git/factory`, or remove the hook to get something through. If the same step fails twice for the same reason, tell the operator what you found and what you suggest.
+If it stops, read the reason. Fix what blocks it, such as a missing tool or a wrong check, then run `factory idea --resume`. It goes on with the last unfinished idea, or with the one whose id you add. A repo runs one idea at a time. Never weaken a check, edit `.git/factory`, or remove the hook to get something through. If the same step fails twice for the same reason, tell the operator what you found and what you suggest.
 
 ## 4. Hand it over
 

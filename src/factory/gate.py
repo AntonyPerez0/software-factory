@@ -22,11 +22,13 @@ from factory.store import Store
 POLL_SECONDS = 15
 DEADLINE_SECONDS = 3600
 TAIL = 2000
+MAX_OUTPUT = 50_000_000  # bytes
+FLOODED = -1000  # the `code` of a command stopped for printing more than that; no exit code or signal has this number
 SKILLS = ".agents/skills"
 
 
 class Ran(NamedTuple):
-    code: int | None  # None = timed out
+    code: int | None  # None = timed out, FLOODED = printed too much
     output: str
     seconds: float
 
@@ -42,7 +44,7 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 
 def run_command(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> Ran:
-    """Run a shell command. No process of its group outlives this call."""
+    """Run a shell command. No process of its group outlives this call, and its output cannot fill the disk or our memory."""
     start = time.monotonic()
     # A file, not a pipe: a stray grandchild that holds a pipe open would hang the read.
     with tempfile.TemporaryFile() as out:
@@ -56,15 +58,18 @@ def run_command(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> R
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
+        code = None
         try:
-            code = proc.wait(timeout)
-        except subprocess.TimeoutExpired:
-            code = None
+            while code is None and (left := start + timeout - time.monotonic()) > 0 and os.fstat(out.fileno()).st_size <= MAX_OUTPUT:
+                with suppress(subprocess.TimeoutExpired):
+                    code = proc.wait(min(left, 0.2))
         finally:
             _kill_tree(proc)
             proc.wait()
+        if os.fstat(out.fileno()).st_size > MAX_OUTPUT:
+            code = FLOODED
         out.seek(0)
-        output = out.read().decode("utf-8", "replace").replace("\r\n", "\n")
+        output = out.read(MAX_OUTPUT).decode("utf-8", "replace").replace("\r\n", "\n")
     return Ran(code, output, time.monotonic() - start)
 
 
@@ -79,6 +84,8 @@ def run_check(check: Check, cwd: Path) -> CheckResult:
     work = 0
     if ran.code is None:
         verdict, why = Verdict.RED, f"timed out after {check.timeout}s"
+    elif ran.code == FLOODED:
+        verdict, why = Verdict.RED, f"stopped because it printed more than {MAX_OUTPUT // 10**6} MB"
     elif ran.code in (126, 127):
         verdict, why = Verdict.ERROR, f"command not found or not executable (exit {ran.code}): {check.run}"
     elif ran.code:
@@ -127,10 +134,10 @@ def _check_steps(tree: Path, cfg: Config) -> list[Callable[[], list[CheckResult]
     return [lambda c=c: [run_check(c, tree)] for c in cfg.checks]
 
 
-def _receipt(store: Store, sha: str, platform: str, cfg: Config, results: list[CheckResult], keep: bool = True) -> GateReceipt:
+def _receipt(store: Store, sha: str, platform: str, cfg: Config, results: list[CheckResult]) -> GateReceipt:
     """Record a judgement. ERROR is no judgement, so it is never kept."""
     receipt = GateReceipt(sha, platform, cfg.hash, combine(r.verdict for r in results), tuple(results))
-    if keep and receipt.verdict is not Verdict.ERROR:
+    if receipt.verdict is not Verdict.ERROR:
         store.put_gate(receipt)
     store.emit(
         "gate",
@@ -155,9 +162,7 @@ def gate_local(repo: Repo, store: Store, sha: str, base: str | None, cfg: Config
             steps.append(lambda: [sim.sim_check(tree, cfg.sim)])
         if base and cfg.benches:
             steps.append(lambda: bench.bench_checks(repo, base, sha, cfg.benches))
-        # Without a base the diff-dependent steps did not run, and a receipt has no room to say so.
-        complete = base is not None or not (cfg.mutation or cfg.sim or cfg.benches)
-        return _receipt(store, sha, platform, cfg, _run_steps(repo, tree, sha, steps), keep=complete)
+        return _receipt(store, sha, platform, cfg, _run_steps(repo, tree, sha, steps))
 
 
 def _gh(repo: Repo, *args: str):
@@ -178,11 +183,15 @@ def _gh(repo: Repo, *args: str):
         raise FactoryError(f"gh {' '.join(args[:2])} printed bad JSON: {e}") from None
 
 
-def _github_job(repo: Repo, sha: str, job: str) -> tuple[Verdict, str] | None:
-    """The verdict of `job` over every run of exactly `sha`, or None while one may still come."""
+def _github_runs(repo: Repo, sha: str) -> list[dict]:
     listed = _gh(repo, "run", "list", "--commit", sha, "--limit", "50", "--json", "databaseId,headSha,status")
+    return [r for r in listed if r["headSha"] == sha]
+
+
+def _github_job(repo: Repo, sha: str, job: str, old: set[int]) -> tuple[Verdict, str] | None:
+    """The verdict of `job` over every run of exactly `sha` that is not in `old`, or None while one may still come."""
     conclusions: list[str] = []
-    runs = [r for r in listed if r["headSha"] == sha]
+    runs = [r for r in _github_runs(repo, sha) if r["databaseId"] not in old]
     for run in runs:
         jobs = [j for j in _gh(repo, "run", "view", str(run["databaseId"]), "--json", "jobs")["jobs"] if j["name"] == job]
         if any(j["status"] != "completed" for j in jobs) or (not jobs and run["status"] != "completed"):
@@ -196,15 +205,19 @@ def _github_job(repo: Repo, sha: str, job: str) -> tuple[Verdict, str] | None:
     return combine(known.get(c, Verdict.ERROR) for c in conclusions), f"job {job!r} concluded {', '.join(conclusions)}"
 
 
-def gate_github(repo: Repo, store: Store, sha: str, cfg: Config, platform: Platform) -> GateReceipt:
-    """Push `sha` to its own branch and wait for the named job on exactly that SHA."""
+def gate_github(repo: Repo, store: Store, sha: str, cfg: Config, platform: Platform, fresh: bool = False) -> GateReceipt:
+    """Push `sha` to its own branch and wait for the named job on exactly that SHA. `fresh` counts only runs from now on."""
     branch = f"refs/heads/factory/gate/{sha}"
     start = time.monotonic()
+    old: set[int] = set()
+    if fresh:
+        old = {r["databaseId"] for r in _github_runs(repo, sha)}
+        repo.run("push", "--quiet", cfg.remote, f":{branch}")  # a push that changes nothing starts no run
     repo.git("push", "--quiet", cfg.remote, f"{sha}:{branch}")
     found, trouble = None, "no run appeared"
     while found is None and time.monotonic() - start < DEADLINE_SECONDS:
         try:
-            found = _github_job(repo, sha, platform.job)
+            found = _github_job(repo, sha, platform.job, old)
             trouble = "no finished run"
         except FactoryError as e:  # the network may come back before the deadline
             trouble = str(e)
@@ -218,61 +231,94 @@ def gate_github(repo: Repo, store: Store, sha: str, cfg: Config, platform: Platf
     return _receipt(store, sha, platform.name, cfg, [result])
 
 
-def run_platform(repo: Repo, store: Store, sha: str, base: str | None, cfg: Config, platform: Platform) -> GateReceipt:
+def run_platform(
+    repo: Repo, store: Store, sha: str, base: str | None, cfg: Config, platform: Platform, fresh: bool = False
+) -> GateReceipt:
     if platform.runner == "github":
-        return gate_github(repo, store, sha, cfg, platform)
+        return gate_github(repo, store, sha, cfg, platform, fresh)
     return gate_local(repo, store, sha, base, cfg, platform.name)
 
 
+class Judged(NamedTuple):
+    verdict: Verdict
+    why: str = ""
+    # Only for ERROR: main is asked the same on the same platforms. So if main can answer now, the commit is why this could not.
+    asked_of_main: bool = False
+
+
+def _needs_base(cfg: Config) -> bool:
+    return bool(cfg.mutation or cfg.sim or cfg.benches)
+
+
+def _covers(receipt: GateReceipt, base: str | None, cfg: Config, platform: Platform) -> bool:
+    """Whether a stored receipt answers this question. Main is judged without a base, and that green says nothing about a candidate."""
+    whole = platform.runner != "local" or not _needs_base(cfg) or len(receipt.checks) > len(cfg.checks)
+    return base is None or receipt.verdict is Verdict.RED or whole
+
+
+def _bad(receipt: GateReceipt) -> int:
+    return next(i for i, r in enumerate(receipt.checks) if r.verdict is not Verdict.GREEN)
+
+
 def _why(receipt: GateReceipt) -> str:
-    bad = next(r for r in receipt.checks if r.verdict is not Verdict.GREEN)
+    bad = receipt.checks[_bad(receipt)]
     return f"{receipt.platform}: {bad.name}: {bad.detail}"
 
 
-def gate_commit(repo: Repo, store: Store, sha: str, base: str | None, cfg: Config) -> tuple[Verdict, str]:
-    """Every platform must be GREEN for `sha`. A RED one decides alone, so the rest are not run."""
-    if (cfg.mutation or cfg.sim or cfg.benches) and all(p.runner != "local" for p in cfg.platforms):
-        return Verdict.ERROR, "mutation, sim and bench need a local platform to run on"
-    reasons = []
+def gate_commit(repo: Repo, store: Store, sha: str, base: str | None, cfg: Config, fresh: bool = False) -> Judged:
+    """Every platform must be GREEN for `sha`. A RED one decides alone, so the rest are not run. `fresh` believes no earlier answer."""
+    if _needs_base(cfg) and all(p.runner != "local" for p in cfg.platforms):
+        return Judged(Verdict.ERROR, "mutation, sim and bench need a local platform to run on", asked_of_main=True)
+    errors = []
     for platform in cfg.platforms:
-        receipt = store.gate(sha, cfg.hash, platform.name)
-        if receipt is None or receipt.verdict is Verdict.ERROR:
+        receipt = None if fresh else store.gate(sha, cfg.hash, platform.name)
+        if receipt is None or receipt.verdict is Verdict.ERROR or not _covers(receipt, base, cfg, platform):
             try:
-                receipt = run_platform(repo, store, sha, base, cfg, platform)
+                receipt = run_platform(repo, store, sha, base, cfg, platform, fresh)
             except (FactoryError, OSError) as e:
-                reasons.append(f"{platform.name}: {e}")
+                errors.append(Judged(Verdict.ERROR, f"{platform.name}: {e}"))
                 continue
         if receipt.verdict is Verdict.RED:
-            return Verdict.RED, _why(receipt)
+            return Judged(Verdict.RED, _why(receipt))
         if receipt.verdict is Verdict.ERROR:
-            reasons.append(_why(receipt))
-    return (Verdict.ERROR, reasons[0]) if reasons else (Verdict.GREEN, "")
+            # The configured checks come first in a receipt. What follows them needs a base, so main never runs it.
+            errors.append(Judged(Verdict.ERROR, _why(receipt), _bad(receipt) < len(cfg.checks)))
+    if not errors:
+        return Judged(Verdict.GREEN)
+    return errors[0]._replace(asked_of_main=all(e.asked_of_main for e in errors))
 
 
 def _edits_config(repo: Repo, main: str, sha: str) -> bool:
     return repo.show(main, CONFIG_PATH) != repo.show(sha, CONFIG_PATH)
 
 
-def gate_change(repo: Repo, store: Store, sha: str, main: str) -> tuple[Verdict, str]:
+def gate_change(repo: Repo, store: Store, sha: str, main: str, fresh: bool = False) -> Judged:
     """Gate `sha` under the config at `main`, and under its own as well if it edits the config."""
     base = None if sha == main else main
     cfg = load_config(repo, main)
-    verdict, why = gate_commit(repo, store, sha, base, cfg)
-    if verdict is not Verdict.GREEN or not _edits_config(repo, main, sha):
-        return verdict, why
+    judged = gate_commit(repo, store, sha, base, cfg, fresh)
+    if judged.verdict is not Verdict.GREEN or not _edits_config(repo, main, sha):
+        return judged
     try:
         own = load_config(repo, sha)
     except FactoryError as e:
-        return Verdict.RED, f"its own config is not usable: {e}"
+        return Judged(Verdict.RED, f"its own config is not usable: {e}")
     if own.main != cfg.main:
-        return Verdict.RED, "the main branch cannot be renamed through the queue"
-    verdict, why = gate_commit(repo, store, sha, base, own)
-    return verdict, why and f"under its own config: {why}"
+        return Judged(Verdict.RED, "the main branch cannot be renamed through the queue")
+    judged = gate_commit(repo, store, sha, base, own, fresh)
+    shared = judged.asked_of_main and set(own.platforms) <= set(cfg.platforms)
+    return Judged(judged.verdict, judged.why and f"under its own config: {judged.why}", shared)
 
 
 def skill_problem(repo: Repo, store: Store, base: str, sha: str) -> str | None:
     """Why a skill changed in base..sha may not ship, or None."""
-    names = {p.split("/")[2] for p in repo.changed(base, sha) if p.startswith(SKILLS + "/") and p.count("/") > 2}
+    changed = [p for p in repo.changed(base, sha) if f"{p}/" in (".agents/", f"{SKILLS}/") or p.startswith(f"{SKILLS}/")]
+    if changed:
+        modes = {path: meta[:6] for meta, _, path in (e.partition("\t") for e in repo.git("ls-tree", "-r", "-z", sha, "--", ".agents").split("\0"))}
+        for path in changed:
+            if modes.get(path) in ("120000", "160000"):  # a symlink or a submodule
+                return f"{path} is a link, and what it points at can change without an eval receipt; put the files there"
+    names = {p.split("/")[2] for p in changed if p.count("/") > 2}
     for name in sorted(names):
         r = repo.run("rev-parse", "--verify", "--quiet", f"{sha}:{SKILLS}/{name}")
         if r.returncode:

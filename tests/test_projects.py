@@ -64,6 +64,23 @@ class Work(AgentCase):
             self.assertEqual((first, second), (True, False))
         self.assertIs(self.work(task).state, TaskState.SUBMITTED)
 
+    def test_an_owners_leftover_claim_is_dead_at_once_and_nobody_elses_is(self):
+        self.store.claim("t1.0", "idea")
+        with projects.claimed(self.store, "t1") as other, projects.claimed(self.store, "t1", "idea") as heir:
+            self.assertEqual((other, heir), (False, True))
+        with projects.claimed(self.store, "t2") as other, projects.claimed(self.store, "t2", "idea") as heir:
+            self.assertEqual((other, heir), (True, False))
+
+    def test_a_held_commit_that_lacks_an_answer_is_reviewed_again_not_built_again(self):
+        self.agent("reviewer_2", "sys.exit(1)")
+        held = self.work(self.task())
+        self.assertIs(held.state, TaskState.HELD)
+        self.agent("reviewer_2", "verdict('x')")
+        again = self.work(held, retry=True)
+        self.assertEqual((again.state, again.head), (TaskState.SUBMITTED, held.head))
+        self.assertEqual(len(self.logs("prompt", "builder_a")), 1)
+        self.assertTrue(all(r["approved"] for r in self.store.receipts("review", held.head)))
+
     def test_a_holder_keeps_its_claim_fresh(self):
         with mock.patch.object(projects, "STALE", 0.4), projects.claimed(self.store, "t1") as first:
             time.sleep(0.7)
@@ -109,6 +126,17 @@ class Work(AgentCase):
                 self.assertIn(f"speed: {verdict} (evidence)", task.note)
                 self.assertEqual(compare.call_args.args[1:3], (self.repo.sha("main"), task.head))
         self.assertEqual([e.task for e in self.store.entries()], ["faster"])
+
+    def test_performance_work_may_not_touch_the_benchmark(self):
+        self.repo.git("checkout", "-q", "main")
+        self.commit({"factory.toml": self.config.replace("-c 0", "bench/speed.py"), "bench/speed.py": "print(1)\n"}, "bench")
+        self.agent("builder_a", "(here / 'a.txt').write_text('a\\n'); (here / 'bench/speed.py').write_text('print(1) \\n')")
+        with mock.patch.object(projects.bench, "compare", return_value=BenchResult("speed", "cpu", "faster")) as compare:
+            task = self.work(self.task(project=PERF, bench="speed"))
+        self.assertIs(task.state, TaskState.FAILED)
+        self.assertIn("it changes bench/speed.py, which speed runs", task.note)
+        compare.assert_not_called()
+        self.assertEqual(self.store.entries(), [])
 
     def test_performance_work_without_a_configured_bench_fails_before_it_is_built(self):
         for bench in (None, "nope"):
@@ -224,8 +252,10 @@ class Coordinate(AgentCase):
         self.store.emit("bounce", entry="e", task=None, reason="red: unit")
         self.store.emit("friction", text="asked twice")
         self.store.emit("halt", reason="main itself is red")
-        filed = self.turn(self.item(title="already THERE"), self.item(), self.item(title="do it"))
-        self.assertEqual([(t.title, t.source, t.priority, t.state) for t in filed], [("Do it", "coordinator", 1, TaskState.OPEN)])
+        filed = self.turn(self.item(title="already THERE", priority=2), self.item(), self.item(title="do it"))
+        self.assertEqual([(t.title, t.source, t.priority, t.state) for t in filed],
+                         [("Do it", "coordinator", 1, TaskState.OPEN), ("Already there", "human", 2, TaskState.OPEN)])
+        self.assertEqual(len(self.store.tasks()), 3)
         prompt = self.logs("prompt", "builder_a")[0]
         for shown in ("charter of coordinator", "Already there", "the evidence", "red: unit", "asked twice", "main itself is red", "alert"):
             self.assertIn(shown, prompt)

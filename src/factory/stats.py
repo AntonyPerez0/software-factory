@@ -64,13 +64,17 @@ def measure(repo: Repo, store: Store, days: int, now: float) -> list[tuple[str, 
         velocity.append(("not counted", f"{lost} commits on main that the queue made and this clone has no record of"))
 
     bounces = [e for e in store.events("bounce") if e.at >= since]
-    blockers = sum(bool(f.get("live")) for e in store.events("review") if e.at >= since for f in e.data["findings"])
+    red = sum(e.data.get("cause") == "gate" for e in bounces)
+    # Two reviewers who prove one defect under one title count once.
+    live = {(f.get("sha"), f.get("title", "").casefold()) for e in store.events("review") if e.at >= since for f in e.data["findings"] if f.get("live")}
+    others = Counter(e.data.get("cause", "unknown") for e in bounces if e.data.get("cause") != "gate")
     tested = sum(any(TEST_PATH.search(p) for p in repo.changed(f"{e.data['sha']}^", e.data["sha"])) for e in lands)
     projects = {t.id: t.project for t in store.tasks()}
     by_project = Counter(projects.get(e.data["task"], "no task") for e in lands)
     substance = [
         ("tasks done", str(len({e.data["task"] for e in lands} - {None}))),
-        ("caught before main", f"{len(bounces) + blockers} ({len(bounces)} bounces, {blockers} review findings with a live repro)"),
+        ("caught before main", f"{red + len(live)} ({red} bounces by a red gate, {len(live)} review findings with a live repro)"),
+        ("other bounces", ", ".join(f"{cause} {n}" for cause, n in others.most_common()) or "0"),
         ("commits that touch tests", share(tested, len(lands))),
         ("by project", ", ".join(f"{name} {n}" for name, n in by_project.most_common()) or NONE),
     ]

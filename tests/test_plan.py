@@ -1,10 +1,9 @@
 """Exhaustive proof of the queue's decision function.
 
-Every oracle is tried: every assignment of green, red or error to prefixes 0..n, so 3^(n+1) of them, for
-n from 1 to 8. The shipped config caps a batch at 3 entries, so this covers every possible input of it.
+Every possible game is played: each time plan() asks for a gate, all three answers are followed, for n from 1 to 8.
+The shipped config caps a batch at 3 entries, so this covers every input that it can ever see.
 """
 
-import itertools
 import math
 import unittest
 
@@ -16,37 +15,72 @@ from factory.queue import Gate, Halt, Land, plan
 GREEN, RED, ERROR = Verdict.GREEN, Verdict.RED, Verdict.ERROR
 
 
+def move(n, asked):
+    """What plan() does after these (prefix, answer) pairs, put to it the way step() does."""
+    results, again = {}, None
+    for prefix, verdict in asked:
+        if prefix in results:
+            again = verdict
+        else:
+            results[prefix] = verdict
+    return plan(n, results, again)
+
+
+def games(n, asked=()):
+    """Every way that the gate can answer until plan() stops: the last action, and what was asked in order."""
+    action = move(n, asked)
+    if not isinstance(action, Gate):
+        yield action, asked
+        return
+    if len(asked) > 20 or not 0 <= action.prefix <= n:
+        raise AssertionError(f"n={n}: gate {action.prefix} after {asked}")
+    for verdict in (GREEN, RED, ERROR):
+        yield from games(n, (*asked, (action.prefix, verdict)))
+
+
 def drive(n, oracle):
-    """Run plan() to its end against an oracle. Returns the action and what was gated."""
-    results = {}
-    while isinstance(action := plan(n, results), Gate):
-        if action.prefix in results or not 0 <= action.prefix <= n:
-            raise AssertionError(f"useless gate of {action.prefix}: {oracle}")
-        results[action.prefix] = oracle[action.prefix]
-    return action, results
+    """Run plan() to its end against a gate that always gives the same answers."""
+    asked = ()
+    while isinstance(action := move(n, asked), Gate):
+        asked = (*asked, (action.prefix, oracle[action.prefix]))
+    return action, asked
 
 
 class PlanTest(unittest.TestCase):
-    def test_every_oracle(self):
+    def test_every_game(self):
         for n in range(1, 9):
             bound = math.ceil(math.log2(n)) + 2
-            for oracle in itertools.product((GREEN, RED, ERROR), repeat=n + 1):
-                action, seen = drive(n, oracle)
-                ok = len(seen) <= bound
-                if ERROR in seen.values():
-                    ok &= isinstance(action, Halt)
-                elif isinstance(action, Halt):
-                    ok &= seen.get(0) is RED
+            for action, asked in games(n):
+                last = dict(asked)  # the newest answer for each prefix
+                errors = [i for i, (_, verdict) in enumerate(asked) if verdict is ERROR]
+                ok = len(asked) <= bound + (3 if errors else 0)
+                ok &= [p for p, _ in asked].count(1) <= 2 and all([p for p, _ in asked].count(p) == 1 for p in last if p != 1)
+                if isinstance(action, Halt):
+                    ok &= last.get(0) in (RED, ERROR)
                 else:
-                    ok &= isinstance(action, Land)
-                    ok &= action.prefix == 0 or seen.get(action.prefix) is GREEN
+                    ok &= isinstance(action, Land) and last.get(0, GREEN) is GREEN
+                    ok &= action.prefix == 0 or last.get(action.prefix) is GREEN
+                    ok &= action.prefix > 0 or action.bounce is not None  # every step gets somewhere
                     if action.bounce is None:
-                        ok &= action.prefix == n
+                        ok &= action.prefix == n or bool(errors)
+                    elif last.get(action.bounce) is ERROR:
+                        # Blamed only when it failed alone, then main was green, then it failed alone again.
+                        ok &= (action, asked[-3:]) == (Land(0, 1), ((1, ERROR), (0, GREEN), (1, ERROR)))
                     else:
                         ok &= action.bounce == action.prefix + 1
-                        ok &= seen.get(action.prefix) is GREEN and seen.get(action.bounce) is RED
+                        ok &= last.get(action.prefix) is GREEN and last.get(action.bounce) is RED
                 if not ok:
-                    self.fail(f"n={n} oracle={[*map(str, oracle)]} saw={seen} action={action}")
+                    self.fail(f"n={n} asked={asked} action={action}")
+
+    def test_one_outage_never_bounces_anybody(self):
+        """All answers are green, except those from the start to the end of one outage."""
+        for n in range(1, 9):
+            for start in range(8):
+                for end in range(start + 1, 10):
+                    asked = ()
+                    while isinstance(action := move(n, asked), Gate):
+                        asked = (*asked, (action.prefix, ERROR if start <= len(asked) < end else GREEN))
+                    self.assertTrue(isinstance(action, Halt) or action.bounce is None, (n, start, end, asked, action))
 
     def test_all_green_lands_everything_in_one_run(self):
         for n in range(1, 9):

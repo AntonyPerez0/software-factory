@@ -1,4 +1,5 @@
-# Weekly proof that the gate can still fail. A red run means that the tests missed a bug planted on main.
+# Weekly: plant one bug on main. The [mutation] test must fail on it, and so must at least one [[check]]. A red run means one of them did not.
+# It shows that the checks can fail, not that they catch every bug.
 # The other audits read receipts in .git/factory, which a fresh runner does not have. Run `factory audit` where the queue runs.
 name: audit
 on:
@@ -30,4 +31,5 @@ jobs:
             exit 1
           fi
           python -m pip install "$FACTORY_SOURCE"
+      # Install what your own checks need here.
       - run: python -m factory audit --only canary

@@ -114,11 +114,37 @@ def matches(path: str, glob: str) -> bool:
     return fnmatchcase(path, glob)
 
 
+# What each field annotation above accepts from TOML, and how to say so.
+TYPES = {
+    "str": (str, "a string"),
+    "str | None": (str, "a string"),
+    "int": (int, "a whole number"),
+    "float": ((int, float), "a number"),
+    "tuple[str, ...]": (list, "a list of strings"),
+    "table": (dict, "a table"),
+    "tables": (list, "written with double brackets"),
+}
+
+
+def _want(value, kind: str, where: str):
+    """`value`, if it is of this kind. A string where a list belongs would otherwise be read as a list of letters."""
+    types, name = TYPES[kind]
+    parts = value if kind.startswith("tuple") and isinstance(value, list) else []
+    if not isinstance(value, types) or isinstance(value, bool) or not all(isinstance(p, str) for p in parts):
+        raise FactoryError(f"{CONFIG_PATH}: {where} must be {name}, not {value!r}")
+    if any(isinstance(p, str) and "\0" in p for p in (value, *parts)) or (isinstance(value, int) and abs(value) >= 2**63):
+        raise FactoryError(f"{CONFIG_PATH}: {where}: no command can use {value!r}")
+    return value
+
+
 def _build(cls, raw: dict, where: str):
-    known = {f.name for f in fields(cls)}
-    unknown = set(raw) - known
+    _want(raw, "table", where)
+    known = {f.name: f.type for f in fields(cls)}
+    unknown = set(raw) - set(known)
     if unknown:
         raise FactoryError(f"{CONFIG_PATH}: unknown key in {where}: {', '.join(sorted(unknown))}")
+    for key, value in raw.items():
+        _want(value, known[key], f"{where}: {key}")
     clean = {k: tuple(v) if isinstance(v, list) else v for k, v in raw.items()}
     try:
         return cls(**clean)
@@ -129,7 +155,7 @@ def _build(cls, raw: dict, where: str):
 def _regex(pattern: str, where: str) -> None:
     try:
         groups = re.compile(pattern).groups
-    except re.error as e:
+    except (re.error, OverflowError, RecursionError) as e:
         raise FactoryError(f"{CONFIG_PATH}: {where}: bad regex: {e}") from None
     if groups < 1:
         raise FactoryError(f"{CONFIG_PATH}: {where}: the regex needs a group that captures a count")
@@ -138,13 +164,17 @@ def _regex(pattern: str, where: str) -> None:
 def parse(text: str) -> Config:
     try:
         raw = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as e:
+    except (ValueError, RecursionError) as e:  # a TOMLDecodeError is a ValueError, and so is a number with too many digits
         raise FactoryError(f"{CONFIG_PATH}: {e}") from None
     known = {"main", "remote", "queue", "check", "platform", "mutation", "sim", "bench", "models", "limits", "trust"}
     if unknown := set(raw) - known:
         raise FactoryError(f"{CONFIG_PATH}: unknown section: {', '.join(sorted(unknown))}")
 
-    checks = tuple(_build(Check, c, "[[check]]") for c in raw.get("check", []))
+    for key in ("main", "remote"):
+        if key in raw:
+            _want(raw[key], "str", key)
+
+    checks = tuple(_build(Check, c, "[[check]]") for c in _want(raw.get("check", []), "tables", "[[check]]"))
     if not checks:
         raise FactoryError(f"{CONFIG_PATH}: at least one [[check]] is required; an empty gate passes everything")
     for c in checks:
@@ -154,7 +184,7 @@ def parse(text: str) -> Config:
         if c.min_work < 1:
             raise FactoryError(f"{CONFIG_PATH}: check {c.name!r}: min_work must be at least 1")
 
-    platforms = tuple(_build(Platform, p, "[[platform]]") for p in raw.get("platform", []))
+    platforms = tuple(_build(Platform, p, "[[platform]]") for p in _want(raw.get("platform", []), "tables", "[[platform]]"))
     if not platforms:
         raise FactoryError(f"{CONFIG_PATH}: at least one [[platform]] is required")
     for p in platforms:
@@ -165,7 +195,7 @@ def parse(text: str) -> Config:
     if any(p.runner == "github" for p in platforms) and not raw.get("remote"):
         raise FactoryError(f"{CONFIG_PATH}: github platforms need `remote`")
 
-    benches = tuple(_build(Bench, b, "[[bench]]") for b in raw.get("bench", []))
+    benches = tuple(_build(Bench, b, "[[bench]]") for b in _want(raw.get("bench", []), "tables", "[[bench]]"))
     for b in benches:
         if b.metric not in ("instructions", "cpu", "wall", "rss"):
             raise FactoryError(f"{CONFIG_PATH}: bench {b.name!r}: unknown metric {b.metric!r}")
@@ -174,7 +204,10 @@ def parse(text: str) -> Config:
         if len(set(names)) != len(names):
             raise FactoryError(f"{CONFIG_PATH}: duplicate {kind} name")
 
-    models = {slot: _build(Model, {"slot": slot, **m}, f"[models.{slot}]") for slot, m in raw.get("models", {}).items()}
+    models = {
+        slot: _build(Model, {"slot": slot, **_want(m, "table", f"[models.{slot}]")}, f"[models.{slot}]")
+        for slot, m in _want(raw.get("models", {}), "table", "[models]").items()
+    }
     if models:
         if set(models) != set(MODEL_SLOTS):
             raise FactoryError(f"{CONFIG_PATH}: [models] needs exactly {', '.join(MODEL_SLOTS)}")

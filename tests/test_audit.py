@@ -8,12 +8,18 @@ from helpers import CONFIG, PY, RepoCase
 from factory import agents, audit
 from factory.cli import main
 from factory.config import parse
-from factory.model import CheckResult, GateReceipt, TaskState, Verdict
+from factory.model import GateReceipt, TaskState, Verdict
 from factory.store import Store
 
 MODELS = "".join(
     f'\n[models.{slot}]\nname = "m-{slot}"\ncmd = ["none"]\n' for slot in ("builder_a", "builder_b", "reviewer_1", "reviewer_2")
 )
+CHECK = f"""
+[[check]]
+name = "calc"
+run = '{PY} -B test_calc.py && echo ran 1'
+work = 'ran (\\d+)'
+"""
 MUTATION = f"""
 [mutation]
 test = '{PY} -B test_calc.py'
@@ -29,7 +35,7 @@ SUITE = {
 
 
 class Audit(RepoCase):
-    config = CONFIG + MODELS + MUTATION
+    config = CONFIG + CHECK + MODELS + MUTATION
 
     def setUp(self):
         super().setUp()
@@ -57,17 +63,36 @@ class Audit(RepoCase):
     def test_canary_reports_when_nothing_was_planted(self):
         self.land({"factory.toml": self.config.replace('files = ["calc.py"]', 'files = ["gone.py"]')})
         self.assertIn("no bug could be planted", self.find("canary")[0])
-        self.land({"factory.toml": CONFIG})
+        self.land({"factory.toml": CONFIG + CHECK})
         self.assertIn("nothing proves", self.find("canary")[0])
 
-    def test_canary_reports_a_check_that_is_green_without_work(self):
-        real = audit.gate.run_check
+    def test_canary_reports_checks_whose_exit_code_does_not_change_with_a_bug(self):
+        # The exit code is lost. The count drops here, but a bug that breaks fewer tests would leave enough.
+        blind = "run = '" + PY + " -B test_calc.py && echo ran 1 || true'"
+        self.land({"factory.toml": self.config.replace(f"run = '{PY} -B test_calc.py && echo ran 1'", blind)})
+        [found] = self.find("canary")
+        self.assertIn("no check fails with a bug planted on main", found)
+        self.assertIn("still exit 0: unit, calc", found)
 
-        def gullible(check, cwd):
-            return CheckResult(check.name, Verdict.GREEN, 1, 0.0) if "-c pass" in check.run else real(check, cwd)
+    def test_canary_does_not_take_a_check_that_is_always_red_for_one_that_noticed(self):
+        self.land({"x.bad": ""})
+        [found] = self.find("canary")
+        self.assertIn("check 'unit' is not green on main", found)
 
-        with mock.patch.object(audit.gate, "run_check", gullible):
-            self.assertIn("green when it does nothing", self.find("canary")[0])
+    def test_canary_plants_one_bug_however_much_the_queue_has_landed(self):
+        code, test = CALC.values()
+        for i in range(3):
+            code, test = code + f"x{i} = {i}\n", test + f"import calc\nassert calc.x{i} == {i}\n"
+            self.land({"calc.py": code, "test_calc.py": test}, f"x\n\nFactory-Entry: e{i}")
+        real, runs = audit.gate.run_command, []
+
+        def count(cmd, *args):
+            runs.append(cmd)
+            return real(cmd, *args)
+
+        with mock.patch.object(audit.gate, "run_command", count):
+            self.assertEqual(self.find("canary"), [])
+        self.assertEqual(sum(cmd == f"{PY} -B test_calc.py" for cmd in runs), 3)  # before the bug, with it, after it
 
     def test_a_skill_with_cases_needs_a_receipt_from_a_configured_model(self):
         sha = self.land({**SUITE, ".agents/skills/greet/SKILL.md": SKILL})
@@ -93,6 +118,20 @@ class Audit(RepoCase):
             run.assert_not_called()
             self.assertEqual(self.find("evals", run_evals=True), [])
             self.assertEqual(run.call_count, 12)
+
+    def test_an_answer_that_is_not_ship_is_reported_and_not_asked_for_again(self):
+        self.land({**SUITE, ".agents/skills/greet/SKILL.md": SKILL})
+        with mock.patch.object(agents, "run_agent") as run:
+            for _ in range(3):
+                self.assertIn("the last run said inconclusive", self.find("evals", run_evals=True)[0])
+            self.assertEqual(run.call_count, 12)
+            # A new case is a new question, and so is another model.
+            self.land({k.replace("/hello/", "/bye/"): v for k, v in SUITE.items()})
+            self.find("evals", run_evals=True)
+            self.assertEqual(run.call_count, 12 + 24)
+            self.land({"factory.toml": self.config.replace("m-builder_a", "newer")})
+            self.find("evals", run_evals=True)
+            self.assertEqual(run.call_count, 12 + 24 + 24)
 
     def test_a_skill_without_cases_is_reported(self):
         self.land({".agents/skills/greet/SKILL.md": SKILL})

@@ -219,6 +219,35 @@ log("seen", "\\n".join(seen))
         self.build()
         self.assertEqual(self.logs("skill", "reviewer_1"), ["the rules on main\n"])
 
+    def test_a_builders_waiver_is_in_its_commit_and_the_reviewers_are_told(self):
+        said = "print('Done.\\nMutant-Equivalent: a.txt:1 any letter will do\\nMutant-Equivalent: a.txt:2 opal is sure of it')"
+        self.agent("builder_a", f"(here / 'a.txt').write_text('a\\n'); {said}")
+        self.agent("reviewer_1", f"log('diffs', open('x.diff').read() + open('y.diff').read()); {PREFER_A}")
+        out = self.build()
+        # The second one names the model that wrote it.
+        self.assertEqual(self.repo.git("log", "-1", "--format=%B", out.head), "Add a file\n\nIt says a.\n\nMutant-Equivalent: a.txt:1 any letter will do")
+        self.assertEqual(self.logs("diffs", "reviewer_1")[0].count("Mutant-Equivalent: a.txt:1 any letter will do\n\ndiff --git"), 1)
+        self.assertIn("Do not prefer a change whose claim is false.", self.logs("prompt", "reviewer_1")[0])
+        self.agent("builder_a", "(here / 'a.txt').write_text('a\\n')")
+        self.build(self.task("t2"))
+        self.assertNotIn("claim", self.logs("prompt", "reviewer_1")[1])
+
+    def test_a_waiver_survives_the_fix_round_at_its_new_line(self):
+        self.agent("builder_b", "pass")
+        self.agent("builder_a", """
+p = here / 'a.txt'
+if p.exists():
+    p.write_text('fixed\\n' + p.read_text())
+else:
+    p.write_text('a\\n')
+    print('Mutant-Equivalent: a.txt:1 any letter will do')
+""")
+        for slot in ("reviewer_1", "reviewer_2"):
+            self.agent(slot, f"verdict('x', [{finding(repr('x'), 'grep -q fixed a.txt')}])")
+        out = self.build()
+        self.assertEqual(out.rounds, 2, out)
+        self.assertIn("\n\nMutant-Equivalent: a.txt:2 any letter will do", self.repo.git("log", "-1", "--format=%B", out.head))
+
     def test_findings_without_a_live_repro_do_not_block(self):
         tick = self.out / "tick"
         flaky = f"if [ -e '{tick}' ]; then exit 0; fi; touch '{tick}'; exit 1"
@@ -297,6 +326,39 @@ else:
                 self.assertEqual((task.state, task.head), (TaskState.HELD, out.head))
                 self.assertEqual([r["approved"] for r in self.store.receipts("review", out.head)], [True, False])
 
+    def test_a_reviewer_that_gives_no_verdict_is_asked_once_more(self):
+        self.agent("reviewer_2", f"{PREFER_A} if len(list(out.glob('prompt.reviewer_2.*'))) == 2 else sys.exit(1)")
+        out = self.build()
+        self.assertEqual((out.reason, out.one_shot), ("", True))
+        self.assertEqual([len(self.logs("prompt", s)) for s in ("reviewer_1", "reviewer_2")], [1, 2])
+        self.agent("reviewer_2", "sys.exit(1)")
+        self.build()
+        self.assertEqual(len(self.logs("prompt", "reviewer_2")), 4)
+
+    def test_only_a_missing_verdict_leaves_the_answer_open(self):
+        for code, needed, want in (("sys.exit(1)", 2, None), ("verdict('neither')", 2, False), ("sys.exit(1)", 1, True), (PREFER_A, 2, True)):
+            with self.subTest(code, needed=needed):
+                self.agent("reviewer_2", code)
+                self.assertIs(blinded.approved(self.store, self.build().head, needed), want)
+
+    def test_the_review_skill_is_found_from_a_subfolder(self):
+        (self.root / "app").mkdir()
+        blinded.build_task(Repo(self.root / "app"), self.store, self.task())
+        self.assertIn("Follow the skill", self.logs("prompt", "reviewer_1")[0])
+
+    def test_stopping_also_stops_an_agent_that_was_still_being_set_up(self):
+        def one(late):
+            if not late:
+                time.sleep(0.2)
+                raise KeyboardInterrupt
+            time.sleep(0.5)
+            agents.run_agent(self.store, Model("builder_a", "opal", (sys.executable, "-c", "import time; time.sleep(30)")), "", self.root, 60, "builder")
+
+        start = time.monotonic()
+        with self.assertRaises(KeyboardInterrupt):
+            blinded._parallel(one, [False, True])
+        self.assertLess(time.monotonic() - start, 10)
+
     def test_verdict_format_is_strict(self):
         labels = {"x": "1" * 40}
         good = {"prefer": "x", "findings": [{"on": "x", "title": "t"}]}
@@ -355,6 +417,26 @@ class RunAgent(AgentCase):
             self.assertFalse(self.store.events("agent")[-1].data["ok"])
         with self.assertRaisesRegex(FactoryError, "could not start"):
             agents.run_agent(self.store, Model("builder_a", "opal", ("no-such-agent",)), "", self.root, 5, "builder")
+
+    def test_only_a_real_amount_counts_as_a_reported_cost(self):
+        for cost in ("NaN", "-1", "null", "true", '"1"', "Infinity"):
+            self.run_agent(f"""print('{{"total_cost_usd": {cost}}}')""")
+            self.assertNotIn("cost_usd", self.store.events("agent")[-1].data, cost)
+        with self.assertRaisesRegex(FactoryError, "could not start"):
+            agents.run_agent(self.store, Model("builder_a", "opal", ("no-such-agent",)), "", self.root, 5, "builder")
+        self.assertEqual(self.store.events("agent")[-1].data["cost_usd"], 0)
+
+    def test_an_interrupted_run_is_killed_and_recorded(self):
+        real = agents.subprocess.Popen.wait
+
+        def wait(proc, timeout=None):
+            if timeout == 20:
+                raise KeyboardInterrupt
+            return real(proc, timeout)
+
+        with mock.patch.object(agents.subprocess.Popen, "wait", wait), self.assertRaises(KeyboardInterrupt):
+            self.run_agent("import time; time.sleep(30)")
+        self.assertEqual([e.data["ok"] for e in self.store.events("agent")], [False])
 
     def test_a_timeout_kills_the_whole_tree(self):
         mark = self.out / "alive"

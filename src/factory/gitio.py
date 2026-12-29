@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from factory import config
@@ -65,18 +64,31 @@ class Repo:
 
     @contextmanager
     def checkout(self, sha: str):
-        """A clean detached worktree at exactly `sha`, removed on exit."""
-        tmp = Path(tempfile.mkdtemp(prefix="work-"))
-        tree = tmp / "src"
-        try:
-            self.git("worktree", "add", "--detach", "--quiet", str(tree), sha)
+        """A clean detached checkout of exactly `sha`, removed on exit.
+
+        It is a repo of its own that borrows our objects. A linked worktree would share our config, hooks, refs and
+        sparse-checkout: what runs in it could change ours, and ours could hide files from it. `git clone --shared`
+        would copy nothing from a shallow repo, and leaves out commits that no branch holds."""
+        if self.ok("config", "--get-regexp", r"^(remote\..*\.promisor|extensions\.partialclone)$"):  # a partial clone
+            self.git("rev-list", "--objects", "--no-walk", sha)  # fetches missing files, which the checkout could not
+        with tempfile.TemporaryDirectory(prefix="work-", ignore_cleanup_errors=True) as tmp:
+            tree = Path(tmp) / "src"
+            form = self.git("rev-parse", "--show-object-format")
+            self.git("init", "--quiet", "--template=", "-b", "unborn", f"--object-format={form}", str(tree), env={"GIT_DEFAULT_REF_FORMAT": "files"})
+            own = tree / ".git"
+            (own / "objects/info").mkdir(parents=True, exist_ok=True)
+            (own / "objects/info/alternates").write_text(f"{(self.common / 'objects').as_posix()}\n", encoding="utf-8", newline="\n")
+            (own / "packed-refs").write_text(self.run("show-ref").stdout, encoding="utf-8", newline="\n")
+            if (self.common / "shallow").exists():
+                (own / "shallow").write_bytes((self.common / "shallow").read_bytes())
+            if (self.common / "lfs").is_dir():
+                self.git("config", "lfs.storage", (self.common / "lfs").as_posix(), cwd=tree)
+            self.git("checkout", "--quiet", "--detach", sha, cwd=tree)
             if self.git("rev-parse", "HEAD", cwd=tree) != sha:
                 raise GitError(f"checkout is not at {sha}")
+            if gone := self.git("ls-files", "--deleted", cwd=tree):  # git leaves out a file whose object it lacks, and exits 0
+                raise GitError(f"the checkout of {sha} lacks {gone.splitlines()[0]}")
             yield tree
-        finally:
-            self.run("worktree", "remove", "--force", str(tree))
-            shutil.rmtree(tmp, ignore_errors=True)
-            self.run("worktree", "prune")
 
 
 def load_config(repo: Repo, rev: str) -> config.Config:
@@ -88,6 +100,14 @@ def load_config(repo: Repo, rev: str) -> config.Config:
 
 
 def main_branch(repo: Repo) -> str:
-    """The branch the queue owns, as named by HEAD's config, or `main`."""
-    text = repo.show("HEAD", config.CONFIG_PATH)
-    return config.parse(text).main if text else "main"
+    """The branch the queue owns, as named by HEAD's config. If HEAD has none, the branch whose own config names it, or `main`."""
+    if text := repo.show("HEAD", config.CONFIG_PATH):
+        return config.parse(text).main
+    found = []
+    for branch in repo.git("for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").splitlines():
+        with suppress(FactoryError):
+            if load_config(repo, f"refs/heads/{branch}").main == branch:
+                found.append(branch)
+    if len(found) > 1:
+        raise FactoryError(f"{' and '.join(found)} each name themselves as main in {config.CONFIG_PATH}; check out the right one")
+    return found[0] if found else "main"

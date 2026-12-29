@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+import itertools
 import random
 import re
-import sys
 import time
 from dataclasses import dataclass, replace
 
 from factory import gate, mutate, skilleval
-from factory.config import Config
+from factory.config import Check, Config
 from factory.gitio import Repo, load_config, main_branch
 from factory.model import FactoryError, Task, TaskState, Verdict
 from factory.stats import landed_commits
@@ -36,26 +36,35 @@ def slug(text: str) -> str:
 
 
 def canary(s: Subject) -> list[Finding]:
-    """Break main on purpose. The test must notice, and a check that does nothing must not be green."""
-    found = []
-    with s.repo.checkout(s.main) as tree:
-        for check in s.cfg.checks:
-            silent = replace(check, run=f'"{sys.executable}" -c pass')
-            if gate.run_check(silent, tree).verdict is Verdict.GREEN:
-                found.append(Finding(slug(check.name), f"check {check.name!r} is green when it does nothing", "Its `work` regex matches empty output. Fix the regex in factory.toml."))
-        if s.cfg.mutation is None:
-            return [*found, Finding("mutation", "nothing proves that the tests can fail", "Add [mutation] to factory.toml.")]
-        nothing = s.repo.git("mktree", input="")
-        # Compared with an empty commit, every line on main counts as changed.
-        empty = s.repo.git("commit-tree", nothing, "-m", "empty", env=skilleval.IDENTITY)
-        got = mutate.mutation_check(s.repo, tree, empty, s.main, replace(s.cfg.mutation, max_mutants=1))
+    """Plant one bug on main. The mutation test must notice it, and so must the checks, which are what the gate runs."""
+    if s.cfg.mutation is None:
+        return [Finding("mutation", "nothing proves that the tests can fail", "Add [mutation] to factory.toml.")]
+    # main's files as one commit on an empty one, so that every line on main counts as changed.
+    empty = s.repo.git("commit-tree", s.repo.git("mktree", input=""), "-m", "empty", env=skilleval.IDENTITY)
+    whole = s.repo.git("commit-tree", f"{s.main}^{{tree}}", "-p", empty, "-m", "main", env=skilleval.IDENTITY)
+    noticed: list[Check] = []
+
+    def ask_the_checks() -> None:
+        # By exit code. A count that merely drops would let a bug through while enough other tests still pass.
+        failing = (c for c in s.cfg.checks if gate.run_command(c.run, tree, c.timeout).code != 0)
+        noticed.extend(itertools.islice(failing, 1))
+
+    with s.repo.checkout(whole) as tree:
+        got = mutate.mutation_check(s.repo, tree, empty, whole, replace(s.cfg.mutation, max_mutants=1), on_kill=ask_the_checks)
+        # A check that is not green without the bug either has not noticed it.
+        clean = gate.run_check(noticed[0], tree) if noticed else None
     if got.verdict is Verdict.ERROR:
-        found.append(Finding("mutation", "the tests on main cannot judge a planted bug", got.detail))
-    elif got.verdict is Verdict.RED:
-        found.append(Finding("mutation", "a bug planted on main was not caught", got.detail))
-    elif got.detail.startswith("no mutable"):
-        found.append(Finding("mutation", "no bug could be planted on main", f"[mutation] matches no code: {got.detail}"))
-    return found
+        return [Finding("mutation", "the tests on main cannot judge a planted bug", got.detail)]
+    if got.verdict is Verdict.RED:
+        return [Finding("mutation", "a bug planted on main was not caught", got.detail)]
+    if got.detail.startswith("no mutable"):
+        return [Finding("mutation", "no bug could be planted on main", f"[mutation] matches no code: {got.detail}")]
+    if clean is None:
+        names = ", ".join(c.name for c in s.cfg.checks)
+        return [Finding("checks", "no check fails with a bug planted on main", f"The [mutation] test fails on that bug, and these still exit 0: {names}. Look for an exit code that is lost, as in `test | tee log`, or for tests that no check runs.")]
+    if clean.verdict is not Verdict.GREEN:
+        return [Finding("checks", f"check {clean.name!r} is not green on main", f"So nobody can tell whether it notices a planted bug.\n{clean.detail}")]
+    return []
 
 
 def _skills(s: Subject) -> list[str]:
@@ -78,13 +87,20 @@ def _stale(s: Subject, name: str) -> str | None:
     return None
 
 
+def _measured(s: Subject, name: str) -> bool:
+    """Whether this exact skill has an answer for these cases and this model. Asking again until it says ship would prove nothing."""
+    receipt = s.store.receipt("skill", skilleval.tree_sha(s.repo, s.main, f"{skilleval.SKILLS}/{name}")) or {}
+    now = {"suite": skilleval.tree_sha(s.repo, s.main, f"{skilleval.SUITES}/{name}"), "models": [s.cfg.models["builder_a"].name]}
+    return all(receipt.get(k) == v for k, v in now.items())
+
+
 def evals(s: Subject, run: bool = False) -> list[Finding]:
     """Skills on main whose evidence is missing, or comes from a model that is gone."""
     found = []
     for name in _skills(s):
         if not _has_suite(s, name) or not (why := _stale(s, name)):
             continue
-        if run:
+        if run and not _measured(s, name):
             skilleval.eval_skill(s.repo, s.store, name, s.main)
             if not (why := _stale(s, name)):
                 continue
@@ -193,7 +209,7 @@ def cmd_friction(args) -> None:
 def register(sub) -> None:
     p = sub.add_parser("audit", help="prove the gate can still fail, and file what has gone stale")
     p.add_argument("--only", action="append", choices=list(AUDITS), help="may be repeated")
-    p.add_argument("--run-evals", action="store_true", help="run stale skill evals; this calls models")
+    p.add_argument("--run-evals", action="store_true", help="run skill evals that are missing or that name a model no longer configured; this calls models")
     p.set_defaults(func=cmd_audit)
     p = sub.add_parser("sample", help="random landed commits for a person to read")
     p.add_argument("count", nargs="?", type=int, default=5)

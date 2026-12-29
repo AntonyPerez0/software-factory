@@ -1,10 +1,14 @@
-"""Compare one benchmark at two commits, interleaved A B B A, and say faster, slower, same or invalid."""
+"""Compare one benchmark at two commits, interleaved A B B A, and say faster, slower, same or invalid.
+
+Faster and same need every run on both sides to print the same result. Work that was left out is not speed.
+"""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import statistics
@@ -13,7 +17,7 @@ import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from factory.config import Bench
 from factory.model import CheckResult, FactoryError, Verdict
@@ -192,15 +196,26 @@ def compare(repo, base: str, sha: str, bench: Bench) -> BenchResult:
     missed = verdict == "same" and ratio > 1 + bench.max_regression
     reason = "past max_regression but within the noise; use more rounds or a steadier metric" if missed else ""
     outputs = tuple(min(h) if len(h) == 1 else "varies" for h in hashes.values())
+    if verdict != "slower" and len(hashes["A"] | hashes["B"]) != 1:
+        reason = f"it would be {verdict}, but not every run printed the same result, so the two sides may not have done the same work"
+        verdict = "invalid"
     return BenchResult(bench.name, bench.metric, verdict, tuple(samples["A"]), tuple(samples["B"]), ratio, p, order, outputs, reason)
 
 
+def named_in(run: str, paths: list[str]) -> list[str]:
+    """The paths that a bench command runs: `python3 bench/parse.py`, `cd bench && ./parse.py`, `python3 -m bench.parse`."""
+    words = {str(PurePosixPath(w)).removeprefix("./") for w in re.findall(r"[^\s\"'`;&|()<>=]+", run.replace("\\", "/"))}
+    words |= {w.replace(".", "/") + ".py" for w in words}
+    return [p for p in paths if any(p == w or p.endswith("/" + w) for w in words)]
+
+
 def bench_checks(repo, base: str, sha: str, benches) -> list[CheckResult]:
+    """RED for a slowdown, ERROR for what could not be measured. A change may alter what the bench prints: that is green, and the detail says so."""
     out = []
     for bench in benches:
         began = time.monotonic()
         r = compare(repo, base, sha, bench)
-        verdict = {"slower": Verdict.RED, "invalid": Verdict.ERROR}.get(r.verdict, Verdict.GREEN)
+        verdict = Verdict.RED if r.verdict == "slower" else Verdict.ERROR if r.ratio is None else Verdict.GREEN
         out.append(CheckResult(f"bench:{bench.name}", verdict, len(r.base) + len(r.head), time.monotonic() - began, str(r)))
     return out
 

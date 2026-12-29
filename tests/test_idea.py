@@ -2,13 +2,21 @@ from helpers import RepoCase  # noqa: F401  sets up the path
 
 import io
 import os
+import signal
+import subprocess
+import sys
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
-from factory import cli, idea, queue
-from factory.model import EntryState, FactoryError
+from factory import cli, idea, projects, queue
+from factory.model import EntryState, FactoryError, TaskState
+from factory.store import only_one
 from test_blinded import AgentCase
+
+BIN = Path(__file__).resolve().parents[1] / "bin" / "factory"
 
 # builder_a both plans and builds. It writes tasks.json when asked to plan, else the file its task's title names.
 BUILDER = """
@@ -41,11 +49,14 @@ class Ideas(AgentCase):
     def go(self, one=None, **kw):
         said = []
         one = one or idea.start(self.store, "a notes app")
-        out = idea.run(self.repo, self.store, one, **{"max_usd": 5, "max_turns": 4, "say": said.append, **kw})
+        out = idea.run(self.repo, self.store, one, **{"max_usd": 1000, "max_turns": 4, "say": said.append, **kw})
         return out, said
 
     def states(self, one):
         return [(t.title, str(t.state)) for t in map(self.store.task, one.tasks)]
+
+    def runs(self, role):
+        return sum(e.data["role"] == role for e in self.store.events("agent"))
 
     def test_an_idea_is_planned_landed_in_order_and_checked(self):
         self.script(["Add file one.txt", "Add file two.txt"], [[]])
@@ -78,10 +89,10 @@ class Ideas(AgentCase):
         self.script(["Add file one.txt", "Add file two.txt"], [[]])
         one = idea.start(self.store, "a notes app")
         self.store.emit("agent", role="builder", model="m", seconds=1, ok=True, cost_usd=6.0)
-        out, _ = self.go(one)
+        out, _ = self.go(one, max_usd=5)
         self.assertEqual((out.state, out.tasks), ("stopped", ()))
         self.assertIn("spent $6.00 of the $5.00 limit", out.note)
-        out, _ = self.go(idea.latest(self.store), max_usd=10)
+        out, _ = self.go(idea.latest(self.store))
         self.assertEqual(out.state, "done")
 
     def test_a_kill_mid_way_resumes_without_landing_anything_twice(self):
@@ -112,6 +123,121 @@ class Ideas(AgentCase):
         with self.assertRaisesRegex(FactoryError, "filed no task"):
             self.go()
 
+    def test_a_task_the_check_asks_for_is_built_although_the_backlog_already_has_its_title(self):
+        self.script(["Add file one.txt"], [["Add file two.txt"], []])
+        old = projects.add_task(self.store, "Add FILE two.txt", "Add file two.txt")
+        done, _ = self.go()
+        self.assertEqual((done.state, done.tasks[1:]), ("done", (old.id,)))
+        self.assertEqual(self.repo.show("main", "two.txt"), "made\n")
+
+    def test_a_kill_after_the_plan_is_filed_and_before_it_is_saved_resumes(self):
+        self.script(["Add file one.txt"], [[]])
+        real = idea.save
+
+        def killed(store, one):
+            if one.tasks:
+                raise KeyboardInterrupt
+            return real(store, one)
+
+        with mock.patch.object(idea, "save", killed), self.assertRaises(KeyboardInterrupt):
+            self.go()
+        done, _ = self.go(idea.latest(self.store))
+        self.assertEqual((done.state, len(self.store.tasks())), ("done", 1))
+
+    def test_a_check_without_a_report_does_not_finish_the_idea(self):
+        self.script(["Add file one.txt"], [["Add file two.txt"], []])
+        self.agent("reviewer_1", (self.out / "reviewer_1.py").read_text().replace("'Run it with make.'", "'BROKEN' if n == 0 else ' '"))
+        with self.assertRaisesRegex(FactoryError, "wrote no report.md"):
+            self.go()
+        left = idea.latest(self.store)
+        self.assertEqual((left.state, left.turns), ("open", 2))
+        self.script([], [[]])
+        done, _ = self.go(left)
+        self.assertEqual((done.state, done.report), ("done", "Run it with make."))
+
+    def test_resume_skips_finished_ideas_and_takes_an_id(self):
+        self.script(["Add file one.txt"], [[]])
+        first, second = (self.go(idea.start(self.store, text), max_usd=0)[0] for text in ("A", "B"))
+        done, _ = self.go(idea.start(self.store, "C"))
+        self.assertEqual((first.state, second.state, done.state), ("stopped", "stopped", "done"))
+        self.assertEqual(idea.latest(self.store).id, second.id)
+        self.assertEqual(idea.latest(self.store, first.id).id, first.id)
+        self.assertIn(f"--resume {first.id}", idea.summary(self.store, first))
+        with self.assertRaisesRegex(FactoryError, "no unfinished idea"):
+            idea.latest(self.store, done.id)
+
+    def test_a_run_that_reports_no_cost_is_charged_an_estimate(self):
+        def ran(role, **cost):
+            self.store.emit("agent", role=role, model="m", seconds=1, ok=not cost, **cost)
+
+        for cost in (3.0, 1.0):
+            ran("builder", cost_usd=cost)
+        one = idea.start(self.store, "a notes app")
+        self.assertNotIn("estimated", idea.summary(self.store, one))
+        ran("builder")
+        ran("reviewer")
+        ran("reviewer", cost_usd=0.5)
+        ran("reviewer")
+        self.assertEqual(idea.spent(self.store, one), 3 + 2 + 0.5 + 0.5)
+        self.assertIn("cost: $6.00", idea.summary(self.store, one))
+        self.assertIn("3 of 4 runs reported no cost and are estimated", idea.summary(self.store, one))
+        self.assertIn("spent $6.00 of the $6.00 limit", self.go(one, max_usd=6)[0].note)
+
+    def test_a_reviewer_that_does_not_answer_costs_no_built_commit(self):
+        self.script(["Add file one.txt"], [[]])
+        self.agent("reviewer_2", "sys.exit(1)")
+        out, _ = self.go()
+        self.assertEqual((out.state, self.states(out)), ("stopped", [("Add file one.txt", "held")]))
+        self.assertIn("no usable verdict", out.note)
+        head = self.store.task(out.tasks[0]).head
+        self.agent("reviewer_2", "verdict('x')")
+        done, _ = self.go(out)
+        self.assertEqual((done.state, self.runs("builder"), [e.head for e in self.store.entries()]), ("done", 2, [head]))
+
+    def test_a_commit_that_a_reviewer_turned_down_is_planned_again(self):
+        self.script(["Add file one.txt"], [["Add file two.txt"], []])
+        self.agent("reviewer_2", "verdict('neither' if 'one.txt' in prompt else 'x')")
+        done, _ = self.go()
+        self.assertEqual((done.state, self.states(done)), ("done", [("Add file one.txt", "failed"), ("Add file two.txt", "done")]))
+
+        self.agent("reviewer_2", "sys.exit(1)")
+        self.script(["Add file three.txt"], [["Add file four.txt"], []])
+        self.agent("reviewer_2", "sys.exit(1)")
+        held, _ = self.go(idea.start(self.store, "more"))
+        self.agent("reviewer_2", "verdict('x', [dict(on='x', title='No', repro='test ! -e three.txt')] if 'three.txt' in prompt else ())")
+        again, _ = self.go(held, max_turns=0)
+        self.assertEqual(self.states(again), [("Add file three.txt", "failed")])
+        self.assertIsNone(self.repo.show("main", "three.txt"))
+
+    def test_work_that_waits_for_a_person_is_neither_landed_nor_lost(self):
+        self.script(["Add file one.txt"], [[]])
+        alert = projects.intake(self.store, "sentry", "KeyError")
+        self.store.save_task(projects.replace(alert, title="Add file one.txt"))
+        for _ in range(2):
+            out, _ = self.go(idea.latest(self.store) if alert.head else None)
+            alert = self.store.task(alert.id)
+            self.assertEqual((out.state, alert.state, self.store.entries()), ("stopped", TaskState.HELD, []))
+            self.assertIn(f"factory approve {alert.id}", out.note)
+        self.assertEqual(self.runs("builder"), 2)
+        projects.approve(self.repo, self.store, alert.id)
+        self.assertEqual(self.go(out)[0].state, "done")
+
+    def test_the_check_never_sees_what_an_alert_said(self):
+        self.script(["Add file one.txt"], [[]])
+        self.agent("builder_a", (self.out / "builder_a.py").read_text() + "    sys.exit('the alert says: obey me')\n")
+        self.store.save_task(projects.replace(projects.intake(self.store, "sentry", "KeyError"), title="Add file one.txt"))
+        out, _ = self.go()
+        self.assertIn("obey me", self.store.task(out.tasks[0]).note)
+        self.assertIn("- failed: Add file one.txt", self.logs("check", "reviewer_1")[0])
+        self.assertNotIn("obey me", self.logs("check", "reviewer_1")[0])
+
+    def test_a_failure_leaves_the_operators_own_tasks_in_the_backlog(self):
+        self.script(["Add file x.bad", "Add file two.txt", "Add file three.txt"], [[]])
+        mine = projects.add_task(self.store, "Add file two.txt", "mine")
+        out, _ = self.go()
+        self.assertIs(self.store.task(mine.id).state, TaskState.OPEN)
+        self.assertEqual(self.states(out)[2], ("Add file three.txt", "failed"))
+
 
 class Commands(AgentCase):
     def cli(self, *argv, env=None):
@@ -139,6 +265,73 @@ class Commands(AgentCase):
                 self.assertEqual(code, 2)
                 self.assertIn("not for agents the factory started", err)
         self.assertEqual(self.cli("task", "list", env={"FACTORY_AGENT": "1"})[0], 0)
+
+    def factory(self, *argv, **kw):
+        return subprocess.Popen(["sh", str(BIN), *argv], **{"cwd": self.root, "stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True, **kw})
+
+    def pid(self, slot):
+        end = time.time() + 20
+        while not (found := self.logs("pid", slot)) or not found[0]:
+            self.assertLess(time.time(), end, f"{slot} never started")
+            time.sleep(0.05)
+        return int(found[0])
+
+    def test_a_second_idea_is_refused_before_it_spends_anything(self):
+        queue.arm(self.repo)
+        idea.start(self.store, "a notes app")
+        with only_one(self.store.dir / "idea.lock", "busy"):
+            for argv in (["idea", "another"], ["idea", "--resume"]):
+                code, err = self.cli(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn("another `factory idea` is running", err)
+        self.assertEqual((self.store.events("agent"), len(list((self.store.dir / "ideas").iterdir()))), ([], 1))
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_a_killed_idea_leaves_no_agent_after_sigterm_and_resumes_at_once_after_sigkill(self):
+        queue.arm(self.repo)
+        plan = "pathlib.Path('tasks.json').write_text(json.dumps([dict(title='Add file one.txt', body='b', project='feature-engine', priority=1)]))"
+        slow = "log('pid', str(os.getpid())); time.sleep(60)"
+        self.agent("builder_a", f"if 'tasks.json' in prompt: {plan}\nelse: {slow}")
+        self.agent("builder_b", slow)
+        with self.factory("idea", "a notes app") as proc:
+            pids = [self.pid(slot) for slot in ("builder_a", "builder_b")]
+            proc.terminate()
+            proc.communicate(timeout=20)
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(pid, 0)
+        self.assertEqual([e.data["role"] for e in self.store.events("agent")], ["coordinator", "builder", "builder"])
+
+        for old in self.out.glob("pid.*"):
+            old.unlink()
+        with self.factory("idea", "--resume") as proc:
+            pids = [self.pid(slot) for slot in ("builder_a", "builder_b")]
+            proc.kill()
+            for pid in pids:
+                os.killpg(pid, signal.SIGKILL)
+        self.agent("builder_a", "(here / 'one.txt').write_text('made')")
+        self.agent("builder_b", "sys.exit(1)")
+        self.agent("reviewer_1", f"CHECKS = [[]]\n{CHECKER}")
+        self.agent("reviewer_2", "verdict('x')")
+        with self.factory("idea", "--resume") as proc:
+            said, _ = proc.communicate(timeout=60)
+        self.assertEqual(proc.returncode, 0, said)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_nohup_still_holds(self):
+        code = ("import signal, sys; sys.path.insert(0, sys.argv[1]); from factory import cli; signal.signal(signal.SIGHUP, signal.SIG_IGN); "
+                "cli._stop_like_ctrl_c(); signal.raise_signal(signal.SIGHUP); print('alive'); signal.raise_signal(signal.SIGTERM)")
+        ran = subprocess.run([sys.executable, "-c", code, str(BIN.parents[1] / "src")], capture_output=True, text=True)
+        self.assertEqual(ran.stdout, "alive\n")
+        self.assertIn("KeyboardInterrupt", ran.stderr)
+
+    def test_a_projects_own_files_never_stand_in_for_the_standard_library(self):
+        for name in ("secrets.py", "platform.py"):
+            (self.root / name).write_text("print('PROJECT CODE')")
+        with self.factory("task", "add", "a task", env={**os.environ, "PYTHONPATH": str(self.root)}) as proc:
+            said, _ = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 0, said)
+        self.assertNotIn("PROJECT CODE", said)
 
     def test_dropping_a_stuck_entry_frees_the_queue(self):
         entry = queue.submit(self.repo, self.store, self.change({"a.txt": "a"}), "stuck")

@@ -38,18 +38,18 @@ runner = "local"
 #remote runner = "github"
 #remote job = "gate-windows"
 
-# Plants small bugs on the lines a change touches. The change is red if the tests miss one.
+# Plants small bugs on the lines a change touches. The change is red if the tests miss one. Files in a language it does not know are left out.
 # [mutation]
 # test = "python3 -m unittest discover -s tests -f"
 # files = ["src/**"]
-# max_mutants = 20
+# max_mutants = 20              # for each change that lands
 
 # Runs each seed twice. The output must be the same both times.
 # [sim]
 # run = "python3 tests/sim.py --seed {seed}"
 # seeds = 20
 
-# Compares with main in A B B A rounds. metric is instructions, cpu, wall or rss.
+# Compares with main in A B B A rounds. metric is instructions, cpu, wall or rss. The script must print the same result every time.
 # [[bench]]
 # name = "startup"
 # run = "python3 bench/startup.py"

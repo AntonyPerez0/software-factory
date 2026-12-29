@@ -33,7 +33,7 @@ factory idea "what you want"
 4. The merge queue tests the exact commit that will land. It is the only thing that can move `main`. Batches hold at most three changes, and a red batch is bisected.
 5. A model that built none of it runs the product and compares it with the idea. What is missing becomes the next steps.
 
-It stops when nothing is missing, at the spending limit, or after four rounds, and says which. `factory idea --resume` goes on from there.
+It stops when nothing is missing, at the spending limit, or after four rounds, and says which. `factory idea --resume` goes on from there, also after a crash. A repo runs one idea at a time.
 
 ## Other commands
 
@@ -44,7 +44,7 @@ It stops when nothing is missing, at the spending limit, or after four rounds, a
 | `factory sample` | random landed commits to read yourself |
 | `factory friction "..." --key K` | record a correction; twice means write a check |
 | `factory skill eval NAME` | blinded comparison that a changed skill needs before it can land |
-| `factory audit` | prove that the gate still fails when it should |
+| `factory audit` | plant a bug on main and report it if the gate stays green |
 | `factory revert SHA`, `factory queue drop ID` | undo a landing, or remove a stuck entry |
 
 [docs/SHIFT-LEFT.md](docs/SHIFT-LEFT.md) covers planted bugs, simulation, benchmarks and proofs. [docs/DESIGN.md](docs/DESIGN.md) has the rules the code keeps.
@@ -55,4 +55,9 @@ It stops when nothing is missing, at the spending limit, or after four rounds, a
 - The lock on `main` stops accidents. It does not stop an agent on your account that sets out to remove it.
 - The default models all come from one vendor, so they can miss the same things. Any command that reads a prompt on stdin can replace them in `factory.toml`.
 - History and the trust record live in `.git/factory` on one machine. A cloud session loses them when it ends.
-- The spending limit uses the cost that agents report. It is checked between steps, so a step that is running can pass it.
+- The spending limit uses the cost that agents report. A run that reports none, such as one that timed out, is charged the highest cost reported so far for its role, or $2 when there is none. The summary says how many runs were estimated. Runs that a hard kill of the factory cut off are not counted.
+- The limit is checked between steps, so a step that is running can pass it.
+
+## License
+
+[MIT](LICENSE). Three skills come from other MIT-licensed work: see [THIRD_PARTY.md](.agents/skills/THIRD_PARTY.md).

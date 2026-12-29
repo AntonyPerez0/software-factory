@@ -19,18 +19,20 @@ from helpers import CONFIG, PY, RepoCase
 
 from factory import gate, queue
 from factory.gitio import Repo, load_config
-from factory.model import EntryState, FactoryError, Verdict
+from factory.model import CheckResult, EntryState, FactoryError, Verdict
 from factory.store import Store
 
 CHECK = """
 import pathlib, sys
 here = pathlib.Path(".")
 print("ran 1")
+if any(here.glob("*.mute")):
+    sys.exit(127)
 sys.exit(any(here.glob("*.bad")) or any(p.with_suffix(".right").exists() for p in here.glob("*.left")))
 """
 # clash: all rewrite the same file, so only the first can land. spoiler: a bad entry that clashes with those.
-# pair: two entries that are fine alone and red together.
-KINDS = ("good", "bad", "core", "spoiler", "clash", "clash", "pair")
+# pair: two entries that are fine alone and red together. mute: the gate can never give an answer for it.
+KINDS = ("good", "bad", "core", "spoiler", "clash", "clash", "pair", "mute")
 
 
 class Killed(BaseException):
@@ -44,6 +46,7 @@ class World:
         self.kinds: dict[str, str] = {}  # title -> kind
         self.fuse = 0  # the queue dies at the fuse-th crash point; 0 is never
         self.faults = True
+        self.outage = 0  # from the outage-th gate of a step on, until the step ends, no check can answer; 0 is never
         self.stamps = 0
         self.case = RepoCase()
         self.case.config = CONFIG.replace(f"{PY} check.py", f"{PY} -S check.py")
@@ -75,6 +78,13 @@ class World:
         if self.faults and self.rng.random() < 0.1:
             self.say("gate fault")
             raise FactoryError("simulated fault")
+        if self.outage:
+            self.outage -= 1
+            if not self.outage:
+                self.outage = 1
+                self.say("outage")
+                with mock.patch.object(gate, "run_check", lambda check, cwd: CheckResult(check.name, Verdict.ERROR, 0, 0, "outage")):
+                    return self.real_gate(*args)
         return self.real_gate(*args)
 
     def plans(self) -> list[tuple[str, str, dict]]:
@@ -87,6 +97,7 @@ class World:
                 "bad": [{f"{i}.bad": "x"}],
                 "core": [{f"core/{i}": "x"}],
                 "clash": [{"shared.txt": f"{i}\n"}],
+                "mute": [{f"{i}.mute": "x"}],
                 "spoiler": [{f"{i}.bad": "x", "shared.txt": f"{i}\n"}],
                 "pair": [{f"{i}.left": "x"}, {f"{i}.right": "x"}],
             }[kind]
@@ -104,11 +115,12 @@ class World:
     def step(self) -> str:
         """One queue process: a new Repo and Store, which may die at a crash point."""
         self.fuse = self.rng.randrange(1, 14) if self.faults and self.rng.random() < 0.6 else 0
+        self.outage = self.rng.randrange(1, 5) if self.faults and self.rng.random() < 0.2 else 0
         repo = Repo(self.repo.root)
         summary = "killed"
         with contextlib.suppress(Killed):
             summary = queue.step(repo, Store(repo))
-        self.fuse = 0
+        self.fuse = self.outage = 0
         if summary.startswith("halted: "):
             self.say("halted")
         states = {s: [e.title for e in self.store.entries(s)] for s in EntryState}
@@ -133,7 +145,7 @@ class World:
         assert len(set(landed)) == len(landed), "an entry landed twice"
         for e in self.store.entries():
             kind = self.kinds[e.title]
-            assert not (e.title in landed and kind in ("bad", "spoiler")), "a bad entry landed"
+            assert not (e.title in landed and kind in ("bad", "spoiler", "mute")), "a bad entry landed"
             assert not (e.state is EntryState.LANDED and e.title not in landed), "an entry is recorded as landed but is not on main"
             assert not (e.state is EntryState.BOUNCED and e.title in landed), "an entry landed and bounced"
             assert not (e.state is EntryState.BOUNCED and kind in ("good", "core")), "a good entry was lost"
@@ -154,6 +166,7 @@ class World:
             assert sum(t[:-1] == pair for t in landed) == 1, "exactly one of a pair can land"
         assert not (self.store.dir / "landing").exists(), "the landing authority is left behind"
         assert not self.repo.git("status", "--porcelain", cwd=self.tree), "the checkout of main did not follow"
+        assert self.repo.git("symbolic-ref", "HEAD", cwd=self.tree) == "refs/heads/main", "the checkout of main left it"
         with self.repo.checkout(self.repo.sha("main")) as tree:
             result = gate.run_check(load_config(self.repo, "main").checks[0], tree)
         assert result.verdict is Verdict.GREEN, "main does not pass its own check"

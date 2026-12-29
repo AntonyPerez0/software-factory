@@ -11,12 +11,12 @@ import json
 import os
 import re
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from factory import agents, gate
+from factory import agents, gate, mutate
 from factory.config import Config
 from factory.gitio import Repo, load_config, main_branch
 from factory.model import FactoryError, ReviewReceipt, Task, TaskState
@@ -40,6 +40,9 @@ BUILD_PROMPT = """{charter}
 - Make the smallest change that does the task.
 - Add tests that fail without your change.
 - Run the project's checks (the [[check]] commands in factory.toml) and leave them passing.
+- If factory.toml has [mutation], small bugs are planted on the lines you change, and your tests must fail on each.
+  Where no test could notice one, because the behavior stays the same, end your answer with this on a line of its own:
+  Mutant-Equivalent: path:line reason
 - Commit nothing special. The files you leave here are taken as they are.
 - If you decide against a change, leave the files alone and say why.
 """
@@ -52,6 +55,9 @@ Fix the cause so that each script exits 0. Change nothing else.
 
 {repros}
 """
+
+CLAIMS = (" A line `Mutant-Equivalent: path:line reason` above a diff is a claim that no test could notice a small bug on that line. "
+          "Check it. Do not prefer a change whose claim is false.")
 
 REVIEW_PROMPT = """Review work done for the task below. {intro}
 {skill}Run the code. You may change anything in this directory; nothing you change is kept.
@@ -171,7 +177,10 @@ def _parallel(fn, items) -> list:
         try:
             return [f.result() for f in futures]
         except BaseException:
-            agents.stop_all()
+            for f in futures:
+                f.cancel()
+            while wait(futures, timeout=0.2).not_done:  # one that was still being set up may start an agent only now
+                agents.stop_all()
             raise
 
 
@@ -219,7 +228,10 @@ def _build(repo: Repo, store: Store, cfg: Config, task: Task, base: str, slot: s
             return None, str(e)
     if made in (repo.git("rev-parse", f"{base}^{{tree}}"), repo.git("rev-parse", f"{start}^{{tree}}")):
         return None, f"changed nothing: {said.strip()[-500:]}"
-    sha = commit_tree(repo, made, base, text, task.created)
+    # A builder may name its own model in a reason, and the reviewers will read it.
+    waived = mutate.trailers({at: why for at, why in {**mutate.waivers(mutate.carried_waivers(repo, base, start, made)), **mutate.waivers(said)}.items()
+                              if not any(_names(n, f"{at[0]} {why}") for n in (*cfg.models, *(m.name for m in cfg.models.values())))})
+    sha = commit_tree(repo, made, base, f"{text}\n\n{waived}".strip(), task.created)
     repo.git("update-ref", f"refs/factory/build/{task.id}/{slot[-1]}{round}", sha)
     return Candidate(slot, sha), ""
 
@@ -254,13 +266,16 @@ def _repro_codes(repo: Repo, base: str, sha: str, script: str) -> list[int | Non
 
 
 def _review_one(repo: Repo, store: Store, cfg: Config, base: str, text: str, slot: str, labels: dict[str, str]) -> Review:
-    skill = repo.git("ls-tree", "-r", "--name-only", base, "--", CODE_REVIEW).splitlines()
+    skill = repo.git("ls-tree", "--full-tree", "-r", "--name-only", base, "--", CODE_REVIEW).splitlines()
     names = " or ".join(f'"{label}"' for label in labels)
     if len(labels) == 2:
         intro = ("x/ and y/ are two separate changes for it, each a checkout with the change applied. "
                  "x.diff and y.diff show each change against the same base.")
     else:
         intro = "x/ is a checkout with the change applied. x.diff shows the change."
+    claims = {sha: mutate.trailers(mutate.waivers(repo.git("log", "-1", "--format=%B", sha))) for sha in labels.values()}
+    if any(claims.values()):
+        intro += CLAIMS
     prompt = REVIEW_PROMPT.format(
         intro=intro, task=text, prefer=f'{names} or "neither"', on=names,
         skill=f"Follow the skill in {CODE_REVIEW}. " if skill else "")
@@ -268,7 +283,7 @@ def _review_one(repo: Repo, store: Store, cfg: Config, base: str, text: str, slo
         for label, sha in labels.items():
             clone(repo, sha, base, tmp / label)
             diff = repo.run("diff-tree", "-r", "-p", base, sha).stdout
-            (tmp / f"{label}.diff").write_text(diff, encoding="utf-8")
+            (tmp / f"{label}.diff").write_text(f"{claims[sha]}\n\n{diff}".lstrip(), encoding="utf-8")
             assert_blind(cfg, repo.git("cat-file", "commit", sha), text)
         # From main, so a change to the skill cannot steer its own review.
         for path in skill:
@@ -291,6 +306,9 @@ def _review(repo: Repo, store: Store, cfg: Config, base: str, text: str, shas: l
         return _review_one(repo, store, cfg, base, text, slot, dict(zip("xy", order)))
 
     reviews = _parallel(one, REVIEWERS)
+    if silent := [r.slot for r in reviews if r.prefer is None]:  # no usable verdict says nothing about the change; ask once more
+        again = {r.slot: r for r in _parallel(one, silent)}
+        reviews = [again.get(r.slot, r) for r in reviews]
     for r in reviews:
         store.emit("review", task=seed, round=round, reviewer=cfg.models[r.slot].name, prefer=r.prefer,
                    findings=[asdict(f) for f in r.findings])
@@ -300,8 +318,16 @@ def _review(repo: Repo, store: Store, cfg: Config, base: str, text: str, shas: l
 def _put_receipts(store: Store, cfg: Config, head: str, reviews: list[Review], round: int, blocked: bool = False) -> int:
     for r in reviews:
         receipt = ReviewReceipt(head, cfg.models[r.slot].name, r.approves and not blocked, round)
-        store.put_receipt("review", f"{head}-{r.slot}", asdict(receipt))
+        store.put_receipt("review", f"{head}-{r.slot}", asdict(receipt) | {"answered": blocked or r.prefer is not None})
     return 0 if blocked else sum(r.approves for r in reviews)
+
+
+def approved(store: Store, head: str, needed: int) -> bool | None:
+    """Whether enough reviewers approved exactly `head`. None if it hangs on one that gave no usable verdict."""
+    receipts = store.receipts("review", prefix=head)
+    yes = sum(r["approved"] for r in receipts)
+    silent = sum(not r.get("answered", True) for r in receipts)
+    return True if yes >= needed else None if yes + silent >= needed else False
 
 
 def _live(reviews: list[Review], sha: str) -> tuple[Finding, ...]:

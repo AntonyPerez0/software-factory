@@ -9,7 +9,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from helpers import CONFIG, RepoCase
+from helpers import CONFIG, PY, RepoCase
 
 from factory import blinded, gate, queue
 from factory.cli import main as cli
@@ -113,10 +113,52 @@ class LandTest(QueueCase):
         self.step()
         self.assertEqual(self.states(), {"a": LANDED})
 
-    def test_a_gate_that_cannot_run_a_command_halts(self):
-        self.submit({"check.py": "import sys; sys.exit(127)"}, "a")
+    def test_an_entry_that_makes_the_gate_unanswerable_bounces_and_the_rest_land(self):
+        self.submit({"a.txt": "a"}, "a")
+        self.submit({"check.py": "import sys; sys.exit(127)"}, "mute")
+        self.submit({"b.txt": "b"}, "b")
+        while self.step():
+            pass
+        self.assertEqual(self.states(), {"a": LANDED, "mute": BOUNCED, "b": LANDED})
+        self.assertRegex(self.store.events("bounce")[0].data["reason"], "(?s)^twice the gate could not judge it, while main is green: .*exit 127")
+        self.assertEqual(self.store.events("halt"), [])
+
+    def outage(self, first, last=99):
+        """Every check from the first-th to the last-th of the run cannot be answered."""
+        real, asked = gate.run_check, []
+
+        def run_check(check, cwd):
+            asked.append(check)
+            return real(check, cwd) if not first <= len(asked) <= last else gate.CheckResult(check.name, Verdict.ERROR, 0, 0, "the network is down")
+
+        return mock.patch.object(gate, "run_check", run_check)
+
+    def test_an_outage_halts_and_main_is_asked_again_although_it_has_a_green_receipt(self):
+        gate.gate_change(self.repo, self.store, self.base, self.base)
+        self.submit({"a.txt": "a"}, "a")
+        self.submit({"b.txt": "b"}, "b")
+        with self.outage(1):
+            self.assertIn("halted: the gate cannot judge main either: local: unit: the network is down", self.step())
+        self.assertEqual((self.main(), self.states()), (self.base, {"a": QUEUED, "b": QUEUED}))
+        self.step()
+        self.assertEqual(self.states(), {"a": LANDED, "b": LANDED})
+
+    def test_an_error_that_goes_away_blames_nobody(self):
+        for last in (1, 2):
+            self.submit({f"{last}a.txt": "a"}, f"{last}a")
+            self.submit({f"{last}b.txt": "b"}, f"{last}b")
+            with self.outage(1, last):
+                while self.step():
+                    pass
+        self.assertEqual(set(self.states().values()), {LANDED})
+
+    def test_an_own_config_that_nothing_can_answer_bounces_unless_it_names_another_platform(self):
+        mute = CONFIG.replace("check.py", "check.py && no-such-command-here")
+        self.submit({"factory.toml": mute}, "mute")
+        self.assertIn("bounced 'mute': twice the gate could not judge it", self.step())
+        self.submit({"factory.toml": mute.replace('name = "local"', 'name = "other"')}, "elsewhere")
         self.assertIn("halted", self.step())
-        self.assertEqual(self.states(), {"a": QUEUED})
+        self.assertEqual(self.states()["elsewhere"], QUEUED)
 
     def test_a_core_entry_goes_alone_and_never_jumps_ahead(self):
         self.submit({"a.txt": "a"}, "a")
@@ -135,10 +177,25 @@ class LandTest(QueueCase):
         self.step()
         self.assertEqual((clean / "a.txt").read_text(), "a")
         self.assertEqual(self.repo.git("status", "--porcelain", cwd=clean), "?? untracked")
+        self.assertEqual((dirty / "a.txt").read_text(), "a")
         self.assertEqual((dirty / "check.py").read_text(), "mine\n")
-        self.assertFalse((dirty / "a.txt").exists())
-        self.assertIn(str(dirty), self.warnings.getvalue())
-        self.assertNotIn(str(clean), self.warnings.getvalue())
+        self.assertEqual(self.repo.git("status", "--porcelain", cwd=dirty), "M check.py")
+        self.assertEqual(self.warnings.getvalue(), "")
+
+    def test_a_worktree_with_an_edit_in_the_way_leaves_main_so_that_its_next_commit_undoes_nothing(self):
+        tree = self.root.parent / "tree"
+        self.repo.git("worktree", "add", "-q", str(tree), "main")
+        (tree / "ok.txt").write_text("mine\n1\n2\n3\n")
+        self.submit({"a.txt": "a", "ok.txt": "1\n2\n3\n4\n"}, "a")
+        self.step()
+        self.assertIn(f"{tree} has files of yours", self.warnings.getvalue())
+        self.assertEqual((tree / "ok.txt").read_text(), "mine\n1\n2\n3\n")
+        self.assertEqual(self.repo.git("status", "--porcelain", cwd=tree), "M ok.txt")
+        self.repo.git("commit", "-qam", "mine", cwd=tree)
+        queue.submit(self.repo, self.store, self.repo.git("rev-parse", "HEAD", cwd=tree), "mine")
+        self.step()
+        self.assertEqual(self.repo.show("main", "a.txt"), "a")
+        self.assertEqual(self.repo.show("main", "ok.txt"), "mine\n1\n2\n3\n4\n")
 
     def test_an_untracked_file_in_the_way_is_not_overwritten(self):
         tree = self.root.parent / "tree"
@@ -149,9 +206,47 @@ class LandTest(QueueCase):
         self.assertEqual((tree / "a.txt").read_text(), "mine")
         self.assertIn(str(tree), self.warnings.getvalue())
 
+    def test_an_ignored_file_in_the_way_is_not_overwritten(self):
+        self.submit({".gitignore": "*.env\nlogs/\nnotes\n"}, "ignore")
+        self.step()
+        for name, added in (("my.env", "my.env"), ("logs/today", "logs"), ("notes", "notes/a.txt")):
+            with self.subTest(name):
+                tree = self.root.parent / f"tree-{added.replace('/', '-')}"
+                self.repo.git("worktree", "add", "-q", "-f", str(tree), "main")
+                (tree / name).parent.mkdir(exist_ok=True)
+                (tree / name).write_text("the only copy")
+                self.repo.git("checkout", "-q", "--detach", "main")
+                (self.root / added).parent.mkdir(exist_ok=True)
+                (self.root / added).write_text("theirs")
+                self.repo.git("add", "-f", added)
+                self.repo.git("commit", "-qm", "x")
+                queue.submit(self.repo, self.store, self.repo.sha("HEAD"), f"add {added}")
+                self.assertIn("landed", self.step())
+                self.assertEqual((tree / name).read_text(), "the only copy")
+                self.assertIn(str(tree), self.warnings.getvalue())
+                self.repo.git("checkout", "-q", "--detach", self.base)
+
+    def test_a_file_that_becomes_a_folder_and_back_is_followed(self):
+        tree = self.root.parent / "tree"
+        self.repo.git("worktree", "add", "-q", str(tree), "main")
+        self.submit({"a": "a"}, "file")
+        self.step()
+        self.repo.git("checkout", "-q", "--detach", "main")
+        self.commit({"a": None}, "gone")
+        queue.submit(self.repo, self.store, self.commit({"a/b": "b"}, "folder"), "folder")
+        self.repo.git("checkout", "-q", "--detach", "main")
+        self.step()
+        self.assertEqual((tree / "a/b").read_text(), "b")
+        self.repo.git("checkout", "-q", "--detach", "main")
+        self.commit({"a/b": None}, "gone")
+        self.assertFalse((self.root / "a").exists() and (self.root / "a").rmdir())
+        queue.submit(self.repo, self.store, self.commit({"a": "again"}, "file"), "file again")
+        self.step()
+        self.assertEqual(((tree / "a").read_text(), self.warnings.getvalue()), ("again", ""))
+
     def test_a_red_main_halts_and_only_a_fix_lands(self):
         self.submit({"main.bad": "x"}, "bad")
-        with mock.patch.object(gate, "gate_change", return_value=(Verdict.GREEN, "")):
+        with mock.patch.object(gate, "gate_change", return_value=gate.Judged(Verdict.GREEN)):
             self.step()
         self.submit({"a.txt": "a"}, "a")
         self.assertIn("halted: main itself is red", self.step())
@@ -228,6 +323,16 @@ class RefuseTest(QueueCase):
         self.step()
         self.assertEqual(self.entry(e.id).state, LANDED)
 
+    def test_a_config_with_a_value_of_the_wrong_type_does_not_block_what_is_behind_it(self):
+        for i, bad in enumerate(('timeout = "10m"', 'min_work = "3"', f"timeout = {'9' * 400}", 'run2 = "x"')):
+            entry = self.submit({"factory.toml": CONFIG.replace("skips =", f"{bad}\nskips =")}, bad)
+            good = self.submit({f"{i}.txt": "good"}, "good")
+            self.step()
+            self.step()
+            self.assertEqual(self.entry(entry.id).state, BOUNCED)
+            self.assertIn("its own config is not usable", self.entry(entry.id).reason)
+            self.assertEqual(self.entry(good.id).state, LANDED)
+
     def test_a_skill_without_an_eval_receipt(self):
         files = {".agents/skills/how/SKILL.md": "text"}
         e = self.submit(files, "skill")
@@ -236,6 +341,55 @@ class RefuseTest(QueueCase):
         again = self.submit(files, "skill")
         self.step()
         self.assertEqual(self.entry(again.id).state, LANDED)
+
+
+class CauseTest(QueueCase):
+    def test_a_bounce_records_what_kind_it_is(self):
+        self.submit({"ok.txt": "1\n2\n3\nA\n"}, "land")
+        self.step()
+        self.submit({"ok.txt": "1\n2\n3\nB\n"}, "clash", base=self.base)
+        self.submit({}, "nothing")
+        self.submit({".agents/skills/how/SKILL.md": "x"}, "skill")
+        self.submit({"x.bad": "x"}, "bad")
+        queue.drop(self.repo, self.store, self.submit({"z": "z"}, "unwanted").id)
+        while self.step():
+            pass
+        causes = {e.data["title"]: e.data["cause"] for e in self.store.events("bounce")}
+        self.assertEqual(causes, {"clash": "conflict", "nothing": "empty", "skill": "receipt", "bad": "gate", "unwanted": "dropped"})
+
+    def test_a_missing_review_and_an_unanswerable_gate_are_not_a_red_gate(self):
+        mute = CONFIG.replace("check.py", "no-such-file.py; exit 127;")
+        self.submit({"factory.toml": mute}, "mute")
+        self.step()
+        self.submit({"factory.toml": CONFIG.replace("reviews_required = 0", "reviews_required = 2")}, "strict")
+        self.step()
+        self.submit({"a": "a"}, "unreviewed")
+        self.step()
+        self.assertEqual([e.data["cause"] for e in self.store.events("bounce")], ["unjudged", "review"])
+
+
+class MutationTest(QueueCase):
+    config = CONFIG + f"\n[mutation]\ntest = '{PY} -B t.py'\nfiles = ['calc.py']\n"
+    CALC = "def clamp(n):\n    return 50 if n >= 50 else n\n"
+    # Kills every bug in line 2 but `>= 50` -> `> 50`, which changes nothing.
+    TEST = "from calc import clamp\nassert [clamp(n) for n in (1, 49, 50, 51, 99)] == [1, 49, 50, 50, 50]\n"
+
+    def test_a_waiver_in_the_submitted_commits_reaches_the_gate_with_the_line_it_has_there(self):
+        both = "\n\nMutant-Equivalent: calc.py:2 at 50 both branches return 50"
+        first = self.change({"calc.py": self.CALC, "t.py": self.TEST}, "clamp" + both)
+        queue.submit(self.repo, self.store, self.change({"more.txt": "x"}, "more", base=first), "clamp")
+        self.step()
+        self.assertEqual(self.titles(), ["clamp"], self.store.entries())
+        self.assertIn("Mutant-Equivalent: calc.py:2 at 50 both branches return 50\nFactory-Entry: ", self.repo.git("log", "-1", "--format=%B", "main"))
+        # The entry ahead moves the line down by two.
+        base = self.main()
+        same = self.CALC.replace("50", "60")
+        self.submit({"calc.py": "import os\nimport sys\n" + self.CALC}, "imports")
+        sha = self.change({"calc.py": same, "t.py": self.TEST.replace("51, 99", "61, 99").replace("50", "60")}, "60" + both.replace("50", "60"), base=base)
+        queue.submit(self.repo, self.store, sha, "sixty")
+        self.step()
+        self.assertEqual(self.titles(), ["clamp", "imports", "sixty"], self.store.entries())
+        self.assertIn("Mutant-Equivalent: calc.py:4 at 60", self.repo.git("log", "-1", "--format=%B", "main"))
 
 
 class SubmitTest(QueueCase):
@@ -476,6 +630,73 @@ class HookTest(QueueCase):
             queue.arm(self.repo)
         self.assertEqual(path.read_text(), "#!/bin/sh\necho mine\n")
 
+    def test_a_hook_merged_by_hand_is_kept_and_has_to_work(self):
+        path = self.root / ".git/hooks/reference-transaction"
+        ours = path.read_text()
+        path.write_text("#!/bin/sh\n[ $1 = committed ] && echo mine\n")
+        with self.assertRaisesRegex(FactoryError, "add all of reference-transaction.factory"):
+            queue.arm(self.repo)
+        part = path.with_name("reference-transaction.factory").read_text()
+        self.assertEqual(part, ours)
+        for theirs, works in (("[ $1 = committed ] && echo mine\n", True), ("exit 0\n", False)):
+            merged = f"#!/bin/sh\n{theirs}{part}"
+            path.write_text(merged)
+            self.assertEqual(queue.armed(self.repo), works)
+            if works:
+                queue.arm(self.repo)
+            else:
+                with self.assertRaisesRegex(FactoryError, "let a trial move of main through"):
+                    queue.arm(self.repo)
+            self.assertEqual(path.read_text(), merged)
+        self.assertEqual(self.main(), self.base)
+
+    def test_arming_again_replaces_our_own_hook_for_another_branch(self):
+        path = self.root / ".git/hooks/reference-transaction"
+        ours = path.read_text()
+        path.write_text(ours.replace("refs/heads/main", "refs/heads/old"))
+        self.assertFalse(queue.armed(self.repo))
+        queue.arm(self.repo)
+        self.assertEqual(path.read_text(), ours)
+
+    def test_a_hooks_folder_that_is_not_this_repos_is_left_alone(self):
+        shared = self.root.parent / "shared"
+        shared.mkdir()
+        for value in (str(shared), ".githooks", ".git/hooks", ""):
+            self.repo.git("config", "core.hooksPath", value)
+            self.assertFalse(queue.armed(self.repo), value)
+            with self.assertRaisesRegex(FactoryError, "core.hooksPath"):
+                queue.arm(self.repo)
+        self.submit({"a.txt": "a"}, "a")
+        self.step()
+        self.assertIn("nothing stops others from moving main", self.warnings.getvalue())
+        self.assertEqual((list(shared.iterdir()), (self.root / ".githooks").exists()), ([], False))
+        hooks = self.root / ".git/hooks"
+        self.repo.git("config", "core.hooksPath", str(hooks))
+        queue.arm(self.repo)
+        self.assertTrue(queue.armed(self.repo))
+        self.repo.git("config", "--unset", "core.hooksPath")
+        (hooks / "reference-transaction").unlink()
+        hooks.rename(self.root.parent / "moved")
+        hooks.symlink_to(shared, target_is_directory=True)
+        with self.assertRaisesRegex(FactoryError, "through a link"):
+            queue.arm(self.repo)
+        self.assertEqual(list(shared.iterdir()), [])
+
+    def test_the_right_branch_is_guarded_from_a_branch_without_a_config(self):
+        self.repo.git("update-ref", "refs/heads/feature", self.base)
+        config = 'main = "trunk"\n' + CONFIG
+        trunk = self.change({"factory.toml": config})
+        self.repo.git("branch", "trunk", trunk)
+        self.repo.git("branch", "on-trunk", trunk)
+        for branch in ("main", "feature"):
+            (self.root / ".git/hooks/reference-transaction").unlink(missing_ok=True)
+            self.repo.git("update-ref", f"refs/heads/{branch}", self.change({"factory.toml": None}, base=self.base))
+        self.repo.git("checkout", "-q", "feature")
+        self.assertIn("refs/heads/trunk", queue.arm(self.repo).read_text())
+        self.repo.git("update-ref", "refs/heads/main", self.base)
+        with self.assertRaisesRegex(FactoryError, "main and trunk each name themselves"):
+            queue.arm(self.repo)
+
 
 class CommandTest(QueueCase):
     def setUp(self):
@@ -504,6 +725,19 @@ class CommandTest(QueueCase):
         self.assertEqual(self.repo.changed(self.base, "main"), [])
         self.assertEqual(self.store.events("revert")[0].data["sha"], landed)
 
+    def test_a_revert_keeps_what_landed_later_and_says_when_it_cannot(self):
+        for files in ({"a.txt": "a"}, {"b.txt": "b"}, {"b.txt": "c"}):
+            self.cli("submit", self.change(files, f"set {files}"))
+            self.cli("queue", "run")
+        first, second = self.repo.sha("main~2"), self.repo.sha("main~1")
+        code, out = self.cli("revert", second)
+        self.assertEqual(code, 2)
+        self.assertIn("conflicts with main in b.txt", out)
+        self.assertEqual(self.cli("revert", first)[0], 0)
+        self.cli("queue", "run")
+        self.assertEqual(self.repo.changed(self.base, "main"), ["b.txt"])
+        self.assertIn("changes nothing", self.cli("revert", first)[1])
+
     def test_revert_refuses_what_is_not_on_main(self):
         code, out = self.cli("revert", self.change({"a": "a"}))
         self.assertEqual(code, 2)
@@ -528,8 +762,9 @@ class CommandTest(QueueCase):
         self.assertEqual(self.repo.changed(self.base, "main"), [])
 
     def test_a_halt_stops_the_run(self):
-        self.cli("submit", self.change({"check.py": "import sys; sys.exit(127)"}))
-        code, out = self.cli("queue", "run", "--watch", "1")
+        self.cli("submit", self.change({"a.txt": "a"}))
+        with mock.patch.object(gate, "gate_local", side_effect=FactoryError("no disk")):
+            code, out = self.cli("queue", "run", "--watch", "1")
         self.assertEqual(code, 1)
         self.assertIn("halted", out)
 
