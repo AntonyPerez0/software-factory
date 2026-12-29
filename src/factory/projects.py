@@ -16,7 +16,7 @@ from dataclasses import replace
 from factory import agents, bench, blinded, queue
 from factory.config import Trust
 from factory.gitio import Repo, load_config, main_branch
-from factory.model import PROJECTS, Event, FactoryError, Task, TaskState
+from factory.model import PROJECTS, EntryState, Event, FactoryError, Task, TaskState
 from factory.store import Store
 
 FEATURE, PERF = "feature-engine", "performance-engine"
@@ -113,9 +113,9 @@ def _submit(repo: Repo, store: Store, task: Task) -> Task:
     return store.task(task.id)
 
 
-def _workable(store: Store, task: Task, retry: bool) -> bool:
-    if task.state is TaskState.SUBMITTED:  # a crash between saving the state and queueing
-        return not any(e.task == task.id for e in store.entries())
+def _workable(task: Task, queued: bool, retry: bool) -> bool:
+    if task.state is TaskState.SUBMITTED:  # not queued means a crash between saving the state and queueing
+        return not queued
     return task.state in (TaskState.OPEN, TaskState.CLAIMED) or retry and task.state in (TaskState.FAILED, TaskState.HELD)
 
 
@@ -124,8 +124,9 @@ def work_task(repo: Repo, store: Store, id: str, submit: bool | None = None, ret
     source may land work unattended. `retry` also takes tasks that failed or are held. A held commit that
     only lacks a reviewer's answer is reviewed again, not built again. For `owner` see `claimed`."""
     with claimed(store, id, owner) as mine:
+        queued = any(e.task == id for e in store.entries(EntryState.QUEUED))  # read before the task, which the queue saves before its entry
         task = store.task(id)
-        if not mine or not _workable(store, task, retry):
+        if not mine or not _workable(task, queued, retry):
             return None
 
         def stop(state: TaskState, why: str) -> Task:
@@ -143,6 +144,8 @@ def work_task(repo: Repo, store: Store, id: str, submit: bool | None = None, ret
 
         built = task.head and task.state in (TaskState.CLAIMED, TaskState.SUBMITTED)
         if not built:
+            if task.state is not TaskState.CLAIMED:  # a claimed one was cut off, and what its builders finished still counts
+                blinded.forget_builds(repo, id)
             task = store.save_task(replace(task, state=TaskState.CLAIMED, head=None))
             blinded.build_task(repo, store, task)
             task = store.task(id)

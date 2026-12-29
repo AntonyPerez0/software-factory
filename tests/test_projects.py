@@ -97,6 +97,33 @@ class Work(AgentCase):
         self.assertEqual([e.head for e in self.store.entries()], [head])
         self.assertEqual(len(self.logs("prompt", "builder_a")), 1)
 
+    def test_a_crash_after_one_builder_finished_keeps_its_work(self):
+        self.agent("builder_b", "while not list(out.glob('done.*')): time.sleep(0.02)\nsys.exit(1)")
+        task = self.task()
+        with mock.patch.object(projects.blinded, "_review", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.agent("builder_a", "(here / 'a.txt').write_text('a\\n'); log('done', '')")
+            self.work(task)
+        self.agent("builder_b", "(here / 'b.txt').write_text('b\\n')")
+        self.assertIs(self.work(task).state, TaskState.SUBMITTED)
+        self.assertEqual((len(self.logs("prompt", "builder_a")), len(self.logs("prompt", "builder_b"))), (1, 2))
+
+    def test_a_retry_builds_again(self):
+        self.work(self.task())
+        queue.drop(self.repo, self.store, self.store.entries()[0].id)
+        self.work(self.store.task("t1"), retry=True)
+        self.assertEqual(len(self.logs("prompt", "builder_a")), 2)
+
+    def test_a_crash_before_queueing_a_retry_is_not_mistaken_for_the_bounced_try(self):
+        self.work(self.task())
+        [first] = self.store.entries()
+        queue.drop(self.repo, self.store, first.id)
+        with mock.patch.object(queue, "submit", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.work(self.task(), retry=True)
+        self.assertEqual(self.store.task("t1").head, first.head)  # the same change again, so its SHA tells nothing
+        self.assertEqual(self.work(self.store.task("t1")).state, TaskState.SUBMITTED)
+        self.assertEqual([str(e.state) for e in self.store.entries()], ["bounced", "queued"])
+        self.assertIsNone(self.work(self.store.task("t1")))
+
     def test_trigger_work_is_held_without_trust_and_lands_with_it(self):
         held = self.work(projects.intake(self.store, "sentry", "KeyError: 'a'"))
         self.assertIs(held.state, TaskState.HELD)

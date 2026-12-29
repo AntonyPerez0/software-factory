@@ -188,6 +188,8 @@ def parse(text: str) -> Config:
     if not platforms:
         raise FactoryError(f"{CONFIG_PATH}: at least one [[platform]] is required")
     for p in platforms:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,100}", p.name):  # it is part of the file name of every receipt
+            raise FactoryError(f"{CONFIG_PATH}: platform {p.name!r}: a name has 1 to 100 letters, digits, dots, dashes and underscores, and no spaces")
         if p.runner not in ("local", "github"):
             raise FactoryError(f"{CONFIG_PATH}: platform {p.name!r}: runner must be local or github")
         if p.runner == "github" and not p.job:
@@ -200,7 +202,7 @@ def parse(text: str) -> Config:
         if b.metric not in ("instructions", "cpu", "wall", "rss"):
             raise FactoryError(f"{CONFIG_PATH}: bench {b.name!r}: unknown metric {b.metric!r}")
     for kind, items in (("check", checks), ("platform", platforms), ("bench", benches)):
-        names = [i.name for i in items]
+        names = [i.name.lower() for i in items]  # some file systems see no difference, and a receipt answers for one platform
         if len(set(names)) != len(names):
             raise FactoryError(f"{CONFIG_PATH}: duplicate {kind} name")
 

@@ -159,12 +159,12 @@ def assert_blind(cfg: Config, text: str, *foreign: str) -> None:
     for part in sorted(filter(None, foreign), key=len, reverse=True):
         text = text.replace(part, "\0")
     for name in (*cfg.models, *(m.name for m in cfg.models.values())):
-        if _names(name, text):
+        if _name(name).search(text):
             raise FactoryError(f"blinding broken: an agent would be shown {name!r}")
 
 
-def _names(name: str, text: str) -> bool:
-    return re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", text, re.IGNORECASE) is not None
+def _name(name: str) -> re.Pattern:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", re.IGNORECASE)
 
 
 def _seed(*parts: str) -> str:
@@ -202,6 +202,16 @@ def read_charter(repo: Repo, rev: str, project: str) -> str:
     return text
 
 
+def builds(id: str) -> str:
+    """Where the commits of a task's builders are kept."""
+    return f"refs/factory/build/{id}/"
+
+
+def forget_builds(repo: Repo, id: str) -> None:
+    for ref in repo.git("for-each-ref", "--format=%(refname)", builds(id)).splitlines():
+        repo.git("update-ref", "-d", ref)
+
+
 def task_text(task: Task) -> str:
     """What builders and reviewers are told, and the commit message of every candidate."""
     return "\n".join(f"{task.title}\n\n{task.body}".strip().splitlines())
@@ -214,6 +224,9 @@ def _repro_text(findings) -> str:
 def _build(repo: Repo, store: Store, cfg: Config, task: Task, base: str, slot: str, round: int,
            start: str, repros: tuple[Finding, ...] = ()) -> tuple[Candidate | None, str]:
     """One builder's work as one commit on `base`, or None and why it dropped out."""
+    ref = f"{builds(task.id)}{slot[-1]}{round}"
+    if round == 1 and repo.run("rev-parse", "--verify", "--quiet", f"{ref}^").stdout.strip() == base:
+        return Candidate(slot, repo.sha(ref)), ""  # finished before a crash cut off the rest of the task
     charter, text = read_charter(repo, base, task.project), task_text(task)
     prompt = BUILD_PROMPT.format(charter=charter, task=text)
     if repros:
@@ -230,9 +243,9 @@ def _build(repo: Repo, store: Store, cfg: Config, task: Task, base: str, slot: s
         return None, f"changed nothing: {said.strip()[-500:]}"
     # A builder may name its own model in a reason, and the reviewers will read it.
     waived = mutate.trailers({at: why for at, why in {**mutate.waivers(mutate.carried_waivers(repo, base, start, made)), **mutate.waivers(said)}.items()
-                              if not any(_names(n, f"{at[0]} {why}") for n in (*cfg.models, *(m.name for m in cfg.models.values())))})
+                              if not any(_name(n).search(f"{at[0]} {why}") for n in (*cfg.models, *(m.name for m in cfg.models.values())))})
     sha = commit_tree(repo, made, base, f"{text}\n\n{waived}".strip(), task.created)
-    repo.git("update-ref", f"refs/factory/build/{task.id}/{slot[-1]}{round}", sha)
+    repo.git("update-ref", ref, sha)
     return Candidate(slot, sha), ""
 
 
@@ -389,14 +402,17 @@ def build_task(repo: Repo, store: Store, task: Task) -> Outcome:
 
 
 def review_commit(repo: Repo, store: Store, head: str, base: str) -> Outcome:
-    """Review a commit a person wrote. The reviewers see its content without its author or trailers."""
+    """Review one commit. What the factory built names nobody and is shown as it is. What a person wrote is shown without
+    trailers like Co-Authored-By and with every name covered. No other line is left out: it may be a waiver, which lands."""
     cfg = models_config(repo, repo.sha(main_branch(repo)))
-    people = set(repo.git("log", "--format=%an%n%ae%n%cn%n%ce", f"{base}..{head}").splitlines())
-    hidden = [n for n in (*people, *cfg.models, *(m.name for m in cfg.models.values())) if n]
-    message = repo.git("log", "--reverse", "--format=%B", f"{base}..{head}").splitlines()
-    text = "\n".join(line for line in message
-                     if not re.match(r"[\w-]+-by:", line, re.IGNORECASE) and not any(_names(n, line) for n in hidden)).strip()
-    shown = commit_tree(repo, repo.git("rev-parse", f"{head}^{{tree}}"), base, text, 0)
+    shown, people = head, set(repo.git("log", "--format=%an%n%ae%n%cn%n%ce", f"{base}..{head}").splitlines())
+    if people != set(IDENTITY):
+        message = repo.git("log", "--reverse", "--format=%B", f"{base}..{head}").splitlines()
+        text = "\n".join(line for line in message if not re.match(r"[\w-]+-by:", line, re.IGNORECASE)).strip()
+        for name in sorted(filter(None, {*people, *cfg.models, *(m.name for m in cfg.models.values())}), key=len, reverse=True):
+            text = _name(name).sub("[name]", text)
+        shown = commit_tree(repo, repo.git("rev-parse", f"{head}^{{tree}}"), base, text, 0)
+    text = repo.git("log", "-1", "--format=%B", shown)
     reviews = _review(repo, store, cfg, base, text, [shown], head, 1)
     blockers = _live(reviews, shown)
     approvals = _put_receipts(store, cfg, head, reviews, 1, blocked=bool(blockers))

@@ -23,6 +23,16 @@ AGENTS_LINE = (
     "Never move `main` yourself. Commit one finished change, run `factory gate` and `factory review HEAD`, then `factory submit HEAD`. "
     "Skills are in `.agents/skills`."
 )
+GITIGNORE = """\
+# Add what your build and your tests write. The factory lands every new file that is not listed here.
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+node_modules/
+.DS_Store
+"""
 
 
 def _top() -> Repo:
@@ -52,7 +62,7 @@ def init(repo: Repo, remote: str | None = None) -> tuple[list[str], list[str]]:
         repo.git("remote", "get-url", "--", remote)
     source, root = kit(), repo.root
     main = "main" if repo.ok("rev-parse", "--verify", "--quiet", "refs/heads/main") else repo.run("symbolic-ref", "--short", "HEAD").stdout.strip() or "main"
-    files = {CONFIG_PATH: config_text(main, remote)}
+    files = {CONFIG_PATH: config_text(main, remote), ".gitignore": GITIGNORE}
     kept = [p for p in sorted((source / ".agents").rglob("*")) if p.is_file()]
     for path in (*kept, source / "AGENTS.md", source / "CLAUDE.md", source / ".github/workflows/gate.yml"):
         files[path.relative_to(source).as_posix()] = path.read_text(encoding="utf-8")

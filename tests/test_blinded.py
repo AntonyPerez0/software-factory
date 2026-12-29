@@ -2,6 +2,7 @@ from helpers import CONFIG, RepoCase
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -9,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from factory import agents, blinded
+from factory import agents, blinded, gate
 from factory.config import Model
 from factory.gitio import Repo
 from factory.model import FactoryError, Task, TaskState
@@ -393,6 +394,24 @@ class ReviewingAPerson(AgentCase):
         for hidden in ("Opal", "Test", "test@example.com"):
             self.assertNotIn(hidden, seen)
 
+    def test_a_claim_that_names_the_author_is_shown_with_the_name_covered(self):
+        self.agent("reviewer_1", "log('seen', prompt + pathlib.Path('x.diff').read_text()); verdict('x')")
+        self.agent("reviewer_2", "verdict('x')")
+        head = self.change({"p.txt": "p"}, "Fix it\n\nMutant-Equivalent: src/test/p.py:1 opal says so")
+        blinded.review_commit(self.repo, self.store, head, self.repo.sha("main"))
+        self.assertEqual(self.logs("seen", "reviewer_1")[0].count("Mutant-Equivalent: src/[name]/p.py:1 [name] says so"), 2)
+
+    def test_what_the_factory_built_is_shown_again_as_it_was(self):
+        self.agent("builder_a", "(here / 'a.txt').write_text('a'); print('Mutant-Equivalent: src/factory/a.py:1 no test can tell')")
+        for slot in ("reviewer_1", "reviewer_2"):
+            self.agent(slot, "log('seen', pathlib.Path('x.diff').read_text() + pathlib.Path('y.diff').read_text()); verdict('neither')")
+        head = self.build(self.task(title="Teach the factory about opal")).head
+        self.agent("reviewer_1", "log('again', prompt + pathlib.Path('x.diff').read_text()); verdict('x')")
+        blinded.review_commit(self.repo, self.store, head, self.repo.sha("main"))
+        again = self.logs("again", "reviewer_1")[0]
+        self.assertIn("Teach the factory about opal", again)
+        self.assertIn("Mutant-Equivalent: src/factory/a.py:1 no test can tell\n\ndiff --git", again)
+
     def test_a_live_repro_withholds_every_approval(self):
         self.code = f"verdict('x', [{finding(repr('x'), 'exit 1')}])"
         head, out = self.review()
@@ -427,16 +446,30 @@ class RunAgent(AgentCase):
         self.assertEqual(self.store.events("agent")[-1].data["cost_usd"], 0)
 
     def test_an_interrupted_run_is_killed_and_recorded(self):
-        real = agents.subprocess.Popen.wait
-
-        def wait(proc, timeout=None):
-            if timeout == 20:
-                raise KeyboardInterrupt
-            return real(proc, timeout)
-
-        with mock.patch.object(agents.subprocess.Popen, "wait", wait), self.assertRaises(KeyboardInterrupt):
+        with mock.patch.object(agents, "_wait", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             self.run_agent("import time; time.sleep(30)")
         self.assertEqual([e.data["ok"] for e in self.store.events("agent")], [False])
+
+    def test_an_agent_that_floods_its_output_is_stopped(self):
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream), mock.patch.object(gate, "MAX_OUTPUT", 10**6), self.assertRaisesRegex(FactoryError, "printed more than 1 MB") as caught:
+                self.run_agent(f"import sys, time\nfor _ in range(500): sys.{stream}.write('x' * 10**5)\ntime.sleep(30)")
+            self.assertLess(len(str(caught.exception)), 2000)
+
+    def test_only_what_an_unfinished_run_of_an_idea_left_behind_is_stopped(self):
+        idle = (sys.executable, "-c", "import time; time.sleep(30)")
+        self.store.idea = "i1"
+        self.run_agent("pass")
+        ended = self.store.events("agent")[-1].data["run"]
+        self.store.emit("agent_start", run="live", role="builder", model="m", idea=None)  # `factory work` in another process
+        self.store.emit("agent_start", run="dead", role="builder", model="m", idea="i1")
+        procs = {run: subprocess.Popen(idle, env={**os.environ, agents.MARK: run}, start_new_session=True) for run in (ended, "live", "dead", "deadly")}
+        for proc in procs.values():
+            self.addCleanup(proc.wait)
+            self.addCleanup(proc.kill)
+        agents.stop_orphans(self.store)
+        self.assertEqual(procs["dead"].wait(10), -9)
+        self.assertEqual([procs[run].poll() for run in (ended, "live", "deadly")], [None] * 3)
 
     def test_a_timeout_kills_the_whole_tree(self):
         mark = self.out / "alive"

@@ -2,9 +2,12 @@
 
 import json
 import os
+import signal
 import sys
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -80,6 +83,15 @@ class RunCheckTest(unittest.TestCase):
         ran = gate.run_command(py(inner), Path.cwd(), 20)
         self.assertLess(ran.seconds, 10)
         self.assert_dead(int(ran.output.split()[1]))
+
+    def test_every_running_command_can_be_stopped_from_another_thread(self):
+        with ThreadPoolExecutor(1) as thread:
+            ran = thread.submit(gate.run_command, py("import time; time.sleep(60)"), Path.cwd(), 60)
+            while not gate._running:
+                time.sleep(0.01)
+            gate.stop_running()
+            self.assertLess(ran.result(20).seconds, 10)
+        self.assertEqual(gate._running, set())
 
     def test_endless_output_is_red_and_is_stopped_early(self):
         with mock.patch.object(gate, "MAX_OUTPUT", 1_000_000):
@@ -190,6 +202,45 @@ class LocalTest(GateCase):
             self.assertEqual(self.repo.git("rev-parse", "main", cwd=tree), self.base)
             self.assertEqual(self.repo.git("status", "--porcelain", cwd=tree), "")
             self.assertEqual(Path(self.repo.git("config", "lfs.storage", cwd=tree)), self.repo.common / "lfs")
+
+    def test_a_gate_that_git_started_judges_its_checkout_and_leaves_our_repo_alone(self):
+        tree = self.root.parent / "tree"
+        self.repo.git("worktree", "add", "-q", "-b", "feature", str(tree), self.base)
+        sha = self.change({"check.py": "import os, subprocess\nprint('ran', int(os.path.samefile('.', subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], text=True).strip())))\n"})
+        before = (self.root / ".git/config").read_text()
+        with mock.patch.dict(os.environ, GIT_DIR=str(self.root / ".git/worktrees/tree"), GIT_WORK_TREE=str(tree), GIT_CONFIG_PARAMETERS="'x.y=z'"):
+            self.assertEqual(gate.gate_commit(Repo(tree), self.store, sha, None, load_config(self.repo, "main")).verdict, GREEN)
+            self.assertEqual(self.repo.git("config", "x.y"), "z")
+        self.assertEqual((self.root / ".git/config").read_text(), before)
+        self.assertEqual(self.repo.git("symbolic-ref", "HEAD", cwd=tree), "refs/heads/feature")
+        self.assertEqual(self.repo.git("status", "--porcelain", cwd=tree), "")
+
+    def test_a_checkout_has_our_filters_and_remotes_but_cannot_push(self):
+        self.repo.git("config", "filter.rot.clean", "tr a-z n-za-m")
+        self.repo.git("config", "filter.rot.smudge", "tr n-za-m a-z")
+        self.repo.git("config", "lfs.storage", "big")
+        self.repo.git("init", "-q", "--bare", "../hub.git")
+        self.repo.git("remote", "add", "origin", "../hub.git")
+        self.repo.git("push", "-q", "origin", f"{self.base}:refs/heads/old")
+        sha = self.change({".gitattributes": "secret filter=rot\n", "secret": "hello\n"})
+        self.assertEqual(self.repo.show(sha, "secret"), "uryyb\n")
+        with self.repo.checkout(sha) as tree:
+            self.assertEqual((tree / "secret").read_text(), "hello\n")
+            self.assertEqual(Path(self.repo.git("config", "lfs.storage", cwd=tree)), self.repo.common / "big")
+            self.repo.git("fetch", "-q", "origin", "old", cwd=tree)
+            r = self.repo.run("push", "origin", "HEAD:refs/heads/new", cwd=tree)
+        self.assertIn("a checkout of the factory cannot push", r.stderr)
+
+    @unittest.skipIf(os.name == "nt", "signals")
+    def test_a_signal_waits_until_git_is_done(self):
+        session = f"alias.x=!{PY} -c 'import os; print(os.getsid(0))'"
+        self.assertNotEqual(int(self.repo.git("-c", session, "x")), os.getsid(0))
+        done = self.root / "done"
+        timer = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+        timer.start()
+        with self.assertRaises(KeyboardInterrupt):
+            self.repo.git("-c", "alias.x=!sleep 1.5; touch done", "x")
+        self.assertTrue(done.exists())
 
     def test_a_checkout_of_a_shallow_and_of_a_partial_clone(self):
         tip = self.change({"a.txt": "one"})
@@ -305,6 +356,9 @@ class CandidateConfigTest(GateCase):
             ("[queue]", "main = 1\n[queue]"),
             ("[queue]", "models = []\n[queue]"),
             ("[queue]", "models.builder_a = 1\n[queue]"),
+            ('name = "local"', 'name = "a/b"'),
+            ('name = "local"', f'name = "{'x' * 200}"'),
+            ("[[platform]]", '[[platform]]\nname = "Local"\nrunner = "local"\n[[platform]]'),
         ):
             text = CONFIG.replace("run = '", 'run = "').replace("check.py'", 'check.py"') if old == PY else CONFIG
             self.assertIn(old, text)
@@ -313,7 +367,7 @@ class CandidateConfigTest(GateCase):
         self.assertEqual(config.parse(CONFIG + "[trust]\nmin_one_shot = 1\n").trust.min_one_shot, 1)
 
     def test_a_broken_deleted_or_renaming_config_is_red(self):
-        for text in ("nonsense", None, 'main = "trunk"\n' + CONFIG):
+        for text in ("nonsense", None, 'main = "trunk"\n' + CONFIG, CONFIG.replace('name = "local"', 'name = "Ubuntu 24.04"')):
             self.assertEqual(self.judge({"factory.toml": text})[0], RED, text)
 
 

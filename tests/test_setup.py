@@ -46,6 +46,8 @@ class Init(RepoCase):
         cfg = parse((self.root / "factory.toml").read_text(encoding="utf-8"))
         self.assertEqual(([p.name for p in cfg.platforms], cfg.remote, len(cfg.models)), (["local"], None, 4))
         self.assertEqual(self.cli("skill", "lint"), (0, "linted 7 skills\n"))
+        for junk in ("__pycache__/a.pyc", "web/node_modules/x/index.js"):
+            self.assertTrue(self.repo.ok("check-ignore", "-q", junk), junk)
 
     def test_the_first_check_is_red_until_someone_edits_it(self):
         cfg = parse(setup.config_text("main", None))
@@ -64,7 +66,7 @@ class Init(RepoCase):
             self.assertIn(f"os: {p.name},", workflow)
 
     def test_nothing_is_overwritten(self):
-        mine = {"AGENTS.md": "mine\n", "CLAUDE.md": "mine\n", ".agents/skills/code-review/SKILL.md": "mine\n", ".claude/skills/own/SKILL.md": "mine\n"}
+        mine = {".gitignore": "*.log\n", "AGENTS.md": "mine\n", "CLAUDE.md": "mine\n", ".agents/skills/code-review/SKILL.md": "mine\n", ".claude/skills/own/SKILL.md": "mine\n"}
         self.commit(mine, "mine")
         code, out = self.cli("init")
         self.assertEqual(code, 0)

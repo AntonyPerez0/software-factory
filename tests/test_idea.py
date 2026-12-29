@@ -66,6 +66,15 @@ class Ideas(AgentCase):
         self.assertIn("a notes app", self.logs("prompt", "builder_a")[0])
         self.assertIn("- done: Add file one.txt", self.logs("check", "reviewer_1")[0])
         self.assertIn("Run it with make.", idea.summary(self.store, done))
+        self.assertNotIn("nothing was changed", idea.summary(self.store, done))
+        self.assertEqual({e.data["idea"] for e in self.store.events("agent")}, {done.id})
+
+    def test_an_idea_that_landed_nothing_says_so(self):
+        self.script(["Add file x.bad"], [[]])
+        done, _ = self.go()
+        self.assertEqual(done.state, "done")
+        self.assertIn("nothing was changed", idea.summary(self.store, done))
+        self.assertIn("If no task above is done, nothing was changed", self.logs("check", "reviewer_1")[0])
 
     def test_what_the_check_finds_missing_is_built_too(self):
         self.script(["Add file one.txt"], [["Add file two.txt"], []])
@@ -88,7 +97,7 @@ class Ideas(AgentCase):
     def test_the_spending_limit_stops_it_and_resume_goes_on(self):
         self.script(["Add file one.txt", "Add file two.txt"], [[]])
         one = idea.start(self.store, "a notes app")
-        self.store.emit("agent", role="builder", model="m", seconds=1, ok=True, cost_usd=6.0)
+        self.store.emit("agent", role="builder", model="m", seconds=1, ok=True, idea=one.id, cost_usd=6.0)
         out, _ = self.go(one, max_usd=5)
         self.assertEqual((out.state, out.tasks), ("stopped", ()))
         self.assertIn("spent $6.00 of the $5.00 limit", out.note)
@@ -168,12 +177,16 @@ class Ideas(AgentCase):
 
     def test_a_run_that_reports_no_cost_is_charged_an_estimate(self):
         def ran(role, **cost):
-            self.store.emit("agent", role=role, model="m", seconds=1, ok=not cost, **cost)
+            self.store.emit("agent", role=role, model="m", seconds=1, ok=not cost, idea=self.store.idea, **cost)
 
+        other = idea.start(self.store, "a calendar")
         for cost in (3.0, 1.0):
             ran("builder", cost_usd=cost)
         one = idea.start(self.store, "a notes app")
-        self.assertNotIn("estimated", idea.summary(self.store, one))
+        self.assertIn("cost: $0.00, as reported by the agents\n", idea.summary(self.store, one))
+        idea.save(self.store, other)
+        ran("builder", cost_usd=2.0)  # later than the start of this one
+        idea.save(self.store, one)
         ran("builder")
         ran("reviewer")
         ran("reviewer", cost_usd=0.5)
@@ -258,7 +271,7 @@ class Commands(AgentCase):
     def test_an_agent_the_factory_started_cannot_start_agents_or_land_work(self):
         self.agent("builder_a", "log('env', os.environ.get('FACTORY_AGENT', '')); (here / 'a.txt').write_text('a')")
         self.build()
-        self.assertEqual(self.logs("env", "builder_a"), ["1"])
+        self.assertEqual(self.logs("env", "builder_a"), [e.data["run"] for e in self.store.events("agent_start") if e.data["model"] == "opal"])
         for argv in (["idea", "x"], ["work", "feature-engine"], ["build", "t1"], ["review", "main"], ["submit", "main"], ["queue", "run"], ["coordinate"], ["skill", "eval", "code-review"]):
             with self.subTest(argv):
                 code, err = self.cli(*argv, env={"FACTORY_AGENT": "1"})
@@ -307,8 +320,9 @@ class Commands(AgentCase):
         with self.factory("idea", "--resume") as proc:
             pids = [self.pid(slot) for slot in ("builder_a", "builder_b")]
             proc.kill()
-            for pid in pids:
-                os.killpg(pid, signal.SIGKILL)
+        self.addCleanup(lambda: [subprocess.run(["kill", "-9", f"-{pid}"], capture_output=True) for pid in pids])
+        one = idea.latest(self.store)
+        self.assertEqual((len(self.store.events("agent")), len(idea.costs(self.store, one))), (3, 5))
         self.agent("builder_a", "(here / 'one.txt').write_text('made')")
         self.agent("builder_b", "sys.exit(1)")
         self.agent("reviewer_1", f"CHECKS = [[]]\n{CHECKER}")
@@ -316,6 +330,21 @@ class Commands(AgentCase):
         with self.factory("idea", "--resume") as proc:
             said, _ = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 0, said)
+        states = subprocess.run(["ps", "-o", "stat=", "-p", ",".join(map(str, pids))], capture_output=True, text=True).stdout
+        self.assertEqual([s for s in states.split() if not s.startswith("Z")], [])  # a zombie is dead; whoever adopted it may never collect it
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_sigterm_also_stops_a_reviewers_script(self):
+        queue.arm(self.repo)
+        self.agent("builder_a", f"PLAN = ['Add file one.txt']\n{BUILDER}")
+        self.agent("reviewer_1", f"verdict('x', [dict(on='x', title='t', repro='echo $$ > {self.out}/pid.repro.1; exec sleep 60')])")
+        self.agent("reviewer_2", "verdict('x')")
+        with self.factory("idea", "a notes app") as proc:
+            pid = self.pid("repro")
+            proc.terminate()
+            proc.communicate(timeout=10)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pid, 0)
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_nohup_still_holds(self):

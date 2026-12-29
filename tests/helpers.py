@@ -11,9 +11,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from factory.gitio import Repo  # noqa: E402
+from factory.gitio import Repo, clean_env  # noqa: E402
 
 os.environ.pop("FACTORY_AGENT", None)  # an agent runs these tests too
+for name in set(os.environ) - set(clean_env()):
+    del os.environ[name]  # a git hook runs them as well, and there every `git` would act on the repo of that hook
 os.environ.update(
     GIT_CONFIG_GLOBAL=os.devnull,
     GIT_CONFIG_SYSTEM=os.devnull,

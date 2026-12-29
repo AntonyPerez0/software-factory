@@ -9,7 +9,7 @@ import secrets
 import time
 from dataclasses import asdict, dataclass, replace
 
-from factory import blinded, projects, queue
+from factory import agents, blinded, projects, queue
 from factory.gitio import Repo, load_config, main_branch
 from factory.model import FactoryError, TaskState
 from factory.store import Store, only_one, read_json, write_json
@@ -38,7 +38,8 @@ So far:
 Run the product in src/ the way the operator would, and judge whether they have what they asked for.
 Write report.md: how to run it, what you tried, and what you saw. If the operator has what they asked for, write [] to
 tasks.json. Otherwise file only what is missing or broken, in the order it must land. If a task failed, plan around
-the reason. Add nothing the operator did not ask for.
+the reason. If no task above is done, nothing was changed: then write [] only if the product already did all of this,
+and say so in report.md. Add nothing the operator did not ask for.
 {listed}"""
 
 
@@ -56,6 +57,8 @@ class Idea:
 
 
 def save(store: Store, idea: Idea) -> Idea:
+    """Write it down. It is the one this process works on, so every agent started from here on counts as its cost."""
+    store.idea = idea.id
     write_json(store.dir / "ideas" / f"{idea.id}.json", asdict(idea))
     return idea
 
@@ -77,15 +80,19 @@ def latest(store: Store, id: str | None = None) -> Idea:
 
 
 def costs(store: Store, idea: Idea) -> list[tuple[float, bool]]:
-    """What each agent run since the idea began cost, and whether it reported that. A run that did not, such as
-    one that was killed, is charged the most that a run of its role had reported by then."""
+    """What each agent run of this idea cost, and whether it reported that. A run that did not, or that has no end
+    because the factory was killed, is charged the most that a run of its role had reported by then."""
     most: dict[str, float] = {}
     found = []
-    for e in store.events("agent"):
+    events = store.events("agent_start", "agent")
+    ended = {e.data.get("run") for e in events if e.kind == "agent"}
+    for e in events:
+        if e.kind == "agent_start" and e.data["run"] in ended:
+            continue
         role, cost = e.data["role"], e.data.get("cost_usd")
         if cost is not None:
             most[role] = max(cost, most.get(role, 0.0))
-        if e.at >= idea.created:
+        if e.data.get("idea") == idea.id:
             found.append((most.get(role, UNREPORTED) if cost is None else cost, cost is not None))
     return found
 
@@ -174,6 +181,8 @@ def run(repo: Repo, store: Store, idea: Idea, max_usd: float, max_turns: int, sa
 def summary(store: Store, idea: Idea) -> str:
     tasks = [store.task(id) for id in idea.tasks]
     lines = [f"{idea.state}: {idea.note}" if idea.note else idea.state]
+    if not any(t.state is TaskState.DONE for t in tasks):
+        lines.append("nothing was changed: no work for this idea landed")
     lines += [f"  {t.state:9}  {t.title}" for t in tasks]
     runs = costs(store, idea)
     lines.append(f"cost: ${spent(store, idea):.2f}, as reported by the agents")
@@ -194,6 +203,7 @@ def _cmd_idea(args) -> int:
     if not queue.armed(repo):
         raise FactoryError("main is not protected here; run `factory init`, set the checks, commit, then `factory arm`")
     with only_one(store.dir / "idea.lock", "another `factory idea` is running in this repo; wait for it, or stop it first"):
+        agents.stop_orphans(store)
         idea = latest(store, args.text) if args.resume else start(store, args.text)
         idea = run(repo, store, idea, args.max_usd, args.max_turns, say=lambda line: print(line, flush=True))
         print(summary(store, idea))

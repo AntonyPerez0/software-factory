@@ -8,7 +8,6 @@ import secrets
 import shlex
 import sys
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Mapping, NamedTuple
@@ -17,7 +16,7 @@ from factory import blinded, gate, mutate
 from factory.config import Config
 from factory.gitio import GitError, Repo, load_config, main_branch
 from factory.model import Entry, EntryState, FactoryError, TaskState, Verdict
-from factory.store import Store
+from factory.store import Store, only_one
 
 
 @dataclass(frozen=True)
@@ -116,24 +115,8 @@ def submit(repo: Repo, store: Store, head: str, title: str, body: str = "", task
     return store.save_entry(Entry(id, head, title, body.strip(), now, task))
 
 
-@contextmanager
 def _lock(store: Store):
-    """One queue process at a time. The OS releases this lock when the process dies."""
-    store.dir.mkdir(parents=True, exist_ok=True)
-    with open(store.dir / "queue.lock", "a+b") as f:
-        try:
-            if os.name == "nt":
-                import msvcrt
-
-                f.seek(0)
-                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise FactoryError("another process is running the queue") from None
-        yield
+    return only_one(store.dir / "queue.lock", "another process is running the queue")
 
 
 def _finish(repo: Repo, store: Store, entry: Entry, sha: str | None = None, reason: str = "", cause: str = "") -> None:
@@ -171,24 +154,45 @@ def _covered(repo: Repo, tree: Path, old: str, new: str) -> bool:
     return any(path in added or path in folders or not added.isdisjoint(path.parents) for path in mine)
 
 
-def _sync_worktrees(repo: Repo, ref: str, old: str, new: str) -> None:
-    """Bring the files of worktrees that have main checked out to `new`, as a fast-forward merge would: edits to other files stay.
+def _work_tree(repo: Repo, admin: Path) -> Path:
+    """The folder that belongs to the git folder `admin`. Only git's own answer from inside it counts: a folder may be
+    away, or be an empty mount point from where git finds some other checkout."""
+    link = admin / "gitdir"
+    folders = [Path(admin, os.fsdecode(link.read_bytes()).strip()).parent] if link.exists() else [admin.parent, repo.root]
+    for folder in filter(Path.is_dir, folders):
+        r = repo.run("rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", cwd=folder)
+        top, _, found = r.stdout.strip().partition("\n")
+        if not r.returncode and Path(found).resolve() == admin.resolve():
+            return Path(top)
+    raise FactoryError(f"{folders[0]} is not there now, or git does not know it as a checkout of this repo")
 
-    A worktree with something in the way is detached at `old`. If it stayed on main, its files would lack the landed
-    change, and the next `git commit -a` there would undo that change."""
-    for block in repo.git("worktree", "list", "--porcelain").split("\n\n"):
-        lines = block.splitlines()
-        tree = Path(lines[0].removeprefix("worktree "))
-        if f"branch {ref}" not in lines or not tree.is_dir():
+
+def _follow(repo: Repo, tree: Path, old: str, new: str) -> None:
+    """Bring the files of one checkout from `old` to `new`, as a fast-forward merge would: edits to other files stay."""
+    repo.run("update-index", "-q", "--refresh", cwd=tree)
+    if _covered(repo, tree, old, new):
+        raise FactoryError(f"files of yours that git does not track are where {new[:12]} puts its own")
+    repo.git("read-tree", "-m", "-u", old, new, cwd=tree)
+
+
+def _sync_worktrees(repo: Repo, ref: str, old: str, new: str) -> None:
+    """Every checkout of main follows, or is detached at `old`. If it stayed on main, its files would lack the landed
+    change, and the next `git commit -a` there would undo that change. Main has moved, so nothing here may raise."""
+    main = ref.removeprefix("refs/heads/")
+    for admin in (repo.common, *sorted((repo.common / "worktrees").glob("*"))):
+        at = f"--git-dir={admin}"
+        if repo.run(at, "symbolic-ref", "--quiet", "HEAD").stdout.strip() != ref:
             continue
-        repo.run("update-index", "-q", "--refresh", cwd=tree)
-        if _covered(repo, tree, old, new) or not repo.ok("read-tree", "-m", "-u", old, new, cwd=tree):
-            repo.git("update-ref", "--no-deref", "-m", "factory: leave main", "HEAD", old, cwd=tree)
-            main = ref.removeprefix("refs/heads/")
-            _warn(
-                f"{tree} has files of yours that {new[:12]} on {main} would overwrite, so nothing there was touched. "
-                f"It is now detached at {old[:12]}; commit or move your files, then run `git switch {main}`"
-            )
+        if admin == repo.common and repo.run(at, "rev-parse", "--is-bare-repository").stdout.strip() == "true":
+            continue
+        tree = admin
+        try:
+            tree = _work_tree(repo, admin)
+            _follow(repo, tree, old, new)
+        except (FactoryError, OSError) as e:
+            r = repo.run(at, "update-ref", "--no-deref", "-m", "factory: leave main", "HEAD", old)
+            now = f"could not be detached, so do not commit there: {r.stderr.strip()}" if r.returncode else f"is now detached at {old[:12]}"
+            _warn(f"{tree} cannot follow {main} and {now}. Once nothing is in the way, run `git switch {main}` there. The reason: {e}")
 
 
 def _authority(store: Store) -> Path:
@@ -347,6 +351,7 @@ def step(repo: Repo, store: Store) -> str:
         if not armed(repo):
             _warn(f"nothing stops others from moving {branch}; run `factory arm`")
         shas = [main, *(sha for _, sha in stack)]
+        repo.git("update-ref", "refs/factory/stack", shas[-1])  # or git gc may drop what no branch holds yet; the next batch replaces it
         results: dict[int, Verdict] = {}
         again = None
         why: dict[int, str] = {}

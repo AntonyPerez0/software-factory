@@ -22,8 +22,9 @@ Run `factory doctor`. If it finds a hook and config, go to step 3.
 Then:
 
 1. Run `factory init`. In `factory.toml`, replace the example check with the real commands, fastest first, and give each a `work` pattern that counts what ran. Turn on `[mutation]` for the source folders.
-2. Commit it to main. Run `factory gate`. It must be green. Break the code once and see it go red, then undo that.
-3. Run `factory arm`. After this, only the queue moves `main`. In a repo the operator already had, say so and get a yes first.
+2. Run the checks once. `git status` must show no file that they wrote: add each to `.gitignore`, or it lands with the first change or turns its gate red.
+3. Commit it all to main, with the `.gitignore`. Run `factory gate`. It must be green. Break the code once and see it go red, then undo that.
+4. Run `factory arm`. After this, only the queue moves `main`. In a repo the operator already had, say so and get a yes first.
 
 ## 3. Run it
 
@@ -33,7 +34,7 @@ Write the idea out in full, with the choices from step 1, because the agents see
 
 It plans, builds, reviews, tests, and lands each step, then checks the result against the idea. It stops at $25. A run that reports no cost is charged an estimate, and the summary says how many were. Raise the limit with `--max-usd` only when the operator agrees to the amount. Tell them in one line what is planned, and again when something lands or fails.
 
-If it stops, read the reason. Fix what blocks it, such as a missing tool or a wrong check, then run `factory idea --resume`. It goes on with the last unfinished idea, or with the one whose id you add. A repo runs one idea at a time. Never weaken a check, edit `.git/factory`, or remove the hook to get something through. If the same step fails twice for the same reason, tell the operator what you found and what you suggest.
+If it stops, read the reason. Fix what blocks it, such as a missing tool or a wrong check, then run `factory idea --resume`. It goes on with the last unfinished idea, or with the one whose id you add. A repo runs one idea at a time. Never weaken a check, edit `.git/factory`, or remove the hook to get something through. If it says that nothing was changed, no work landed, even when it ends as done: the report must show that the product already did this. If the same step fails twice for the same reason, tell the operator what you found and what you suggest.
 
 ## 4. Hand it over
 

@@ -26,7 +26,7 @@ The plugin tells each session to use the factory for software work. You do not n
 To run it yourself, in a git repo with tests, Python 3.11+, git 2.38+, and the `claude` command:
 
 ```sh
-factory init                 # adds factory.toml, skills and roles; never overwrites
+factory init                 # adds factory.toml, skills, roles and a .gitignore; never overwrites
 # put your test command in factory.toml, commit it to main
 factory gate                 # must be green
 factory arm                  # now only the queue can move main
@@ -64,7 +64,7 @@ It stops when nothing is missing, at the spending limit, or after four rounds, a
 - The lock on `main` stops accidents. It does not stop an agent on your account that sets out to remove it.
 - The default models all come from one vendor, so they can miss the same things. Any command that reads a prompt on stdin can replace them in `factory.toml`.
 - History and the trust record live in `.git/factory` on one machine. A cloud session loses them when it ends.
-- The spending limit uses the cost that agents report. A run that reports none, such as one that timed out, is charged the highest cost reported so far for its role, or $2 when there is none. The summary says how many runs were estimated. Runs that a hard kill of the factory cut off are not counted.
+- The spending limit uses the cost that agents report. A run that reports none, such as one that timed out, is charged the highest cost reported so far for its role, or $2 when there is none. So is a run that a hard kill of the factory cut off. The summary says how many runs were estimated.
 - The limit is checked between steps, so a step that is running can pass it.
 
 ## License

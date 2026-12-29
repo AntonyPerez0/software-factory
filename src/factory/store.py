@@ -68,6 +68,7 @@ def _safe(key: str) -> str:
 class Store:
     def __init__(self, repo: Repo):
         self.dir = repo.state
+        self.idea: str | None = None  # the idea this process works on; every agent it starts counts as its cost
 
     # events
     def emit(self, kind: str, **data) -> Event:

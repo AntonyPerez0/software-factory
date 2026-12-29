@@ -13,6 +13,7 @@ from helpers import CONFIG, PY, RepoCase
 
 from factory import blinded, gate, queue
 from factory.cli import main as cli
+from factory.gitio import Repo
 from factory.model import EntryState, FactoryError, Task, TaskState, Verdict
 from factory.store import Store
 
@@ -188,7 +189,8 @@ class LandTest(QueueCase):
         (tree / "ok.txt").write_text("mine\n1\n2\n3\n")
         self.submit({"a.txt": "a", "ok.txt": "1\n2\n3\n4\n"}, "a")
         self.step()
-        self.assertIn(f"{tree} has files of yours", self.warnings.getvalue())
+        self.assertIn(f"{tree} cannot follow main and is now detached at {self.base[:12]}", self.warnings.getvalue())
+        self.assertIn("ok.txt", self.warnings.getvalue())
         self.assertEqual((tree / "ok.txt").read_text(), "mine\n1\n2\n3\n")
         self.assertEqual(self.repo.git("status", "--porcelain", cwd=tree), "M ok.txt")
         self.repo.git("commit", "-qam", "mine", cwd=tree)
@@ -243,6 +245,73 @@ class LandTest(QueueCase):
         queue.submit(self.repo, self.store, self.commit({"a": "again"}, "file"), "file again")
         self.step()
         self.assertEqual(((tree / "a").read_text(), self.warnings.getvalue()), ("again", ""))
+
+    def test_a_checkout_that_is_away_is_detached_and_nothing_else_is_touched(self):
+        away = self.root.parent / "away"
+        (self.root / ".git/info").mkdir(exist_ok=True)
+        (self.root / ".git/info/exclude").write_text("*.txt\n")
+        self.repo.git("checkout", "-q", "-b", "feature")
+        for i, (tree, mount_point) in enumerate(((away.with_name("usb"), False), (away.with_name("usb2"), True), (self.root / "trees/main", True))):
+            with self.subTest(tree=tree, mount_point=mount_point):
+                old = self.main()
+                self.repo.git("worktree", "add", "-q", str(tree), "main")
+                tree.rename(away)
+                if mount_point:
+                    tree.mkdir()
+                queue.submit(self.repo, self.store, blinded.commit_tree(self.repo, self.tree_with(f"{i}.txt"), old, "x", 0), f"e{i}")
+                (self.root / f"{i}.txt").write_text("the only copy")
+                self.assertIn("landed", self.step())
+                self.assertIn(f"{tree} is not there now", self.warnings.getvalue())
+                self.assertEqual((self.root / f"{i}.txt").read_text(), "the only copy")
+                self.assertEqual(self.repo.git("symbolic-ref", "HEAD"), "refs/heads/feature")
+                self.assertEqual(self.repo.git("diff", "--cached", "--name-only"), "")
+                if mount_point:
+                    tree.rmdir()
+                away.rename(tree)
+                self.assertEqual(self.repo.git("rev-parse", "HEAD", cwd=tree), old)
+                self.assertFalse(self.repo.ok("symbolic-ref", "--quiet", "HEAD", cwd=tree))
+                self.assertEqual(self.repo.git("status", "--porcelain", cwd=tree), "")
+
+    def tree_with(self, name):
+        blob = self.repo.git("hash-object", "-w", "--stdin", input="theirs")
+        return self.repo.git("mktree", input=self.repo.git("ls-tree", "main") + f"\n100644 blob {blob}\t{name}\n")
+
+    def test_no_trouble_in_a_checkout_keeps_a_landing_from_being_recorded(self):
+        self.repo.git("worktree", "add", "-q", str(self.root.parent / "tree"), "main")
+        for i, trouble in enumerate((OSError("disk on fire"), FactoryError("git is on fire"))):
+            self.submit({f"{i}.txt": "a"}, f"e{i}")
+            self.repo.git("switch", "-q", "--ignore-other-worktrees", "main")
+            with mock.patch.object(queue, "_covered", side_effect=trouble):
+                self.assertIn("landed", self.step())
+            self.assertIn("on fire", self.warnings.getvalue())
+            self.assertFalse((self.store.dir / "landing").exists())
+        self.assertEqual(self.states(), {"e0": LANDED, "e1": LANDED})
+
+    def test_a_checkout_with_its_git_folder_elsewhere_follows_and_a_bare_repo_keeps_its_head(self):
+        self.repo.git("init", "-q", "--separate-git-dir", str(self.root.parent / "elsewhere"))
+        head = self.change({"a.txt": "a"})
+        self.repo.git("checkout", "-q", "main")
+        bare = self.root.parent / "bare.git"
+        self.repo.git("clone", "-q", "--bare", str(self.root), str(bare))
+        self.repo.git("fetch", "-q", str(self.root), head, cwd=bare)
+        self.repo.git("worktree", "add", "-q", str(self.root.parent / "tree"), "main", cwd=bare)
+        for path, tree in ((self.root, self.root), (bare, self.root.parent / "tree")):
+            with self.subTest(path):
+                self.repo = Repo(path)
+                self.store = Store(self.repo)
+                queue.submit(self.repo, self.store, head, "a")
+                self.assertIn("landed", self.step())
+                self.assertNotIn("cannot follow", self.warnings.getvalue())
+                self.assertEqual((tree / "a.txt").read_text(), "a")
+                for cwd in (path, tree):
+                    self.assertEqual(self.repo.git("symbolic-ref", "HEAD", cwd=cwd), "refs/heads/main")
+
+    def test_git_gc_during_a_gate_does_not_drop_the_stack(self):
+        self.submit({"a.txt": "a"}, "a")
+        self.submit({"b.bad": "b"}, "b")
+        with mock.patch.object(queue, "_crash_point", lambda name: name == "gated" and self.repo.git("gc", "-q", "--prune=now")):
+            self.assertIn("landed 'a'", self.step())
+        self.assertEqual(self.states(), {"a": LANDED, "b": BOUNCED})
 
     def test_a_red_main_halts_and_only_a_fix_lands(self):
         self.submit({"main.bad": "x"}, "bad")

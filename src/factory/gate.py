@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, Iterable, NamedTuple
 
 from factory.config import CONFIG_PATH, Check, Config, Platform
-from factory.gitio import Repo, load_config, main_branch
+from factory.gitio import Repo, clean_env, load_config, main_branch
 from factory.model import CheckResult, FactoryError, GateReceipt, Verdict
 from factory.store import Store
 
@@ -25,6 +25,7 @@ TAIL = 2000
 MAX_OUTPUT = 50_000_000  # bytes
 FLOODED = -1000  # the `code` of a command stopped for printing more than that; no exit code or signal has this number
 SKILLS = ".agents/skills"
+_running: set[subprocess.Popen] = set()
 
 
 class Ran(NamedTuple):
@@ -43,6 +44,12 @@ def _kill_tree(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
 
 
+def stop_running() -> None:
+    """Kill every command that `run_command` has running now, in any thread. They have sessions of their own, so no signal to us reaches them."""
+    for proc in list(_running):
+        _kill_tree(proc)
+
+
 def run_command(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> Ran:
     """Run a shell command. No process of its group outlives this call, and its output cannot fill the disk or our memory."""
     start = time.monotonic()
@@ -52,7 +59,7 @@ def run_command(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> R
             cmd,
             shell=True,
             cwd=cwd,
-            env={**os.environ, **(env or {})},
+            env={**clean_env(), **(env or {})},
             stdin=subprocess.DEVNULL,
             stdout=out,
             stderr=subprocess.STDOUT,
@@ -60,12 +67,14 @@ def run_command(cmd: str, cwd: Path, timeout: int, env: dict | None = None) -> R
         )
         code = None
         try:
+            _running.add(proc)
             while code is None and (left := start + timeout - time.monotonic()) > 0 and os.fstat(out.fileno()).st_size <= MAX_OUTPUT:
                 with suppress(subprocess.TimeoutExpired):
                     code = proc.wait(min(left, 0.2))
         finally:
             _kill_tree(proc)
             proc.wait()
+            _running.discard(proc)
         if os.fstat(out.fileno()).st_size > MAX_OUTPUT:
             code = FLOODED
         out.seek(0)
