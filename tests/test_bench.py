@@ -17,14 +17,14 @@ MB = 2**20
 posix = unittest.skipIf(os.name == "nt", "Windows can only measure wall time")
 # Logs which side ran, then burns cpu and memory as told by files in its own checkout.
 WORK = """
-import os, pathlib, time
-size, seconds = (float(x) for x in pathlib.Path("cost.txt").read_text().split())
-if log := os.environ.get("BENCH_LOG"): open(log, "a").write("A" if pathlib.Path("base").exists() else "B")
+import os, time
+size, seconds = (float(x) for x in open("cost.txt").read().split())
+if log := os.environ.get("BENCH_LOG"): open(log, "a").write("A" if os.path.exists("base") else "B")
 block = bytearray(b"x") * int(size * 2**20)
 while time.process_time() < seconds: pass
 print("done")
 """
-RUN = f"{PY} work.py"
+RUN = f"{PY} -S work.py"
 
 
 class Decide(unittest.TestCase):
@@ -162,10 +162,13 @@ class Compare(RepoCase):
         self.assertEqual(r.verdict, Verdict.RED, r.detail)
 
     def test_a_large_change_lost_in_noise_says_so(self):
-        values = iter([1, 1, *[10, 9, 14, 10, 10, 13, 9, 10] * 2, 10, 9, 14, 10])
+        # Pairs as they run, A B then B A. Medians are 11 and 12.5, but the order inside pairs is a coin toss.
+        base, head = [10, 9, 12, 9, 15, 15], [15, 14, 11, 9, 15, 8]
+        values = iter([0, 0, *(x for i in range(0, 6, 2) for x in (base[i], head[i], head[i + 1], base[i + 1]))])
         with mock.patch.object(bench, "measure", lambda *a: (next(values), "x")):
-            r = compare(self.repo, self.old, self.old, self.bench(rounds=5))
-        self.assertEqual(r.verdict, "same")
+            r = compare(self.repo, self.old, self.old, self.bench())
+        self.assertEqual((r.base, r.head, r.verdict), (tuple(base), tuple(head), "same"))
+        self.assertIn("within the noise", str(r))
 
     def test_what_cannot_be_judged_is_error_and_names_the_side(self):
         failing = self.new(**{"work.py": "print('x'); raise SystemExit(1)"})

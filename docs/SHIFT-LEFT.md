@@ -42,7 +42,7 @@ name = "parse"
 run = "python3 bench/parse.py"    # prints its result, so it cannot skip the work unseen
 metric = "instructions"    # hardware counters through Linux perf; or cpu, wall, rss
 ```
-Base and head run A B B A, 10 samples a side, in two clean checkouts. RED needs the ratio of medians past 1.05 and p < 0.05. What cannot be measured is ERROR, never a pass and never another metric: no perf counters (common in VMs), a nonzero exit, no output, or memory below the floor of about 11 MB. `rss` is the largest single process. Windows has `wall` only. Benches come from main's config and also run at base. Land the bench script first, then the `[[bench]]` lines, or base fails and the gate says ERROR. See it fail: add 10% more work, commit, and run `factory bench parse`.
+Base and head run A B B A, 10 samples a side, in two clean checkouts. RED needs the ratio of medians past 1.05 and p < 0.05. What cannot be measured is ERROR, never a pass and never another metric: no perf counters (common in VMs), a nonzero exit, no output, or memory below the floor of about 11 MB. `rss` is the largest single process. Windows has `wall` only. `cpu` and `wall` are noisy: on a shared 4-core VM, 5 rounds caught a 10% slowdown in about two of three tries and 25% in 19 of 20. Use `instructions`, or more `rounds`, where that matters. Benches come from main's config and also run at base. Land the bench script first, then the `[[bench]]` lines, or base fails and the gate says ERROR. See it fail: add 25% more work, commit, and run `factory bench parse`.
 
 ## Broken main and silent skips: fail-closed merge gate
 ```toml
