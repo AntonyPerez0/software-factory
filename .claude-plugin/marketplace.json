@@ -1,11 +1,14 @@
 {
   "name": "software-factory",
-  "owner": { "name": "Antony Perez" },
+  "owner": {
+    "name": "Antony Perez"
+  },
   "plugins": [
     {
       "name": "software-factory",
       "source": "./",
       "description": "Ask for the software factory by name and say what you want built. Two agents build each step, two more review it, and only tested commits reach main."
     }
-  ]
+  ],
+  "description": "The software factory plugin."
 }
